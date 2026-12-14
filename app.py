@@ -99,9 +99,7 @@ def extract_weight_kg(product_name):
         return int(val) if val.is_integer() else val
     return 0
 
-
 def parse_coupang_order_pdf(file_bytes):
-    
     """쿠팡 거래명세서 PDF에서 바코드(R...) 위치를 기준점으로 삼아 전체 품목(14개)을 정밀 추출"""
     with pdfplumber.open(BytesIO(file_bytes)) as pdf:
         full_text = '\n'.join(page.extract_text() or '' for page in pdf.pages)
@@ -224,8 +222,8 @@ def parse_coupang_order_pdf(file_bytes):
             'delivery_date': delivery_date,
             'fc_name': fc_name,
             'items': items,
-        }
-
+        }    
+  
 def get_gspread_client():
     if 'gcp_service_account' not in st.secrets:
         raise ValueError('Streamlit Secrets에 [gcp_service_account] 설정이 없습니다.')
