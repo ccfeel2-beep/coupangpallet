@@ -101,9 +101,8 @@ def extract_weight_kg(product_name):
         return int(val) if val.is_integer() else val
     return 0
 
-
 def parse_coupang_order_pdf(file_bytes):
-    """쿠팡 거래명세서 PDF 텍스트 라인 분석 방식으로 상품정보 표(업체발주확정수량) 추출"""
+    """쿠팡 거래명세서 PDF의 단어 X/Y 좌표를 기준으로 상품코드·상품명·업체발주확정수량 추출"""
     with pdfplumber.open(BytesIO(file_bytes)) as pdf:
         full_text = '\n'.join(page.extract_text() or '' for page in pdf.pages)
 
@@ -118,121 +117,109 @@ def parse_coupang_order_pdf(file_bytes):
         delivery_date = parse_date(date_m.group(1).strip())
         fc_name = fc_m.group(1).strip() if fc_m else ''
 
-        # '쿠팡 제출용' 페이지만 수집 (업체 보관용 중복 방지)
-        target_lines = []
-        for page in pdf.pages:
-            page_text = page.extract_text(layout=False) or ''
-            if '업체 보관용' in page_text:
-                break
-            target_lines.extend(page_text.splitlines())
-
-        # '3. 상품정보' 이후부터 '합계' 이전까지 라인만 추출
-        in_table = False
-        table_lines = []
-        for line in target_lines:
-            s = line.strip()
-            if not s:
-                continue
-            if '3. 상품정보' in s or '3.상품정보' in s:
-                in_table = True
-                continue
-            if in_table:
-                if s.startswith('합계') or '(협력사 날인)' in s:
-                    break
-                # 헤더 줄 스킵
-                if any(h in s for h in ('상품코드', '상품명/옵션', 'BOX바코드', '업체발주', '확정수량', '제조일자관리', '유통(소비)기한')):
-                    continue
-                if s == order_no:
-                    continue
-                table_lines.append(s)
-
-        # 상품코드(7~10자리 숫자)로 시작하거나 단독으로 있는 지점을 기준으로 품목 블록 분할
-        blocks = []
-        current_block = None
-        for line in table_lines:
-            code_match = re.match(r'^(\d{7,10})(?:\s+(.*))?$', line)
-            if code_match:
-                if current_block:
-                    blocks.append(current_block)
-                current_block = {
-                    'sku_code': code_match.group(1),
-                    'lines': [code_match.group(2).strip()] if code_match.group(2) else []
-                }
-            elif current_block is not None:
-                current_block['lines'].append(line)
-
-        if current_block:
-            blocks.append(current_block)
-
         items = []
         seen_codes = set()
-        for blk in blocks:
-            sku_code = blk['sku_code']
-            if sku_code in seen_codes:
+
+        for page in pdf.pages:
+            page_text = page.extract_text() or ''
+            if '업체 보관용' in page_text:
+                break
+
+            words = page.extract_words(keep_blank_chars=False, use_text_flow=False)
+            if not words:
                 continue
 
-            name_parts = []
-            confirmed_qty = None
+            # 헤더 단어의 X좌표(열 위치) 동적 탐색
+            code_x_max = 110.0
+            name_x_min = 95.0
+            name_x_max = 270.0
+            qty_x_min = 340.0
+            qty_x_max = 435.0
+            table_top_y = 0.0
+            table_bottom_y = page.height
 
-            for l in blk['lines']:
-                # 날짜(2026-12-15...) 및 Y/N 제거 후 앞부분 텍스트 검사
-                l_no_date = re.sub(r'\d{4}-\d{2}-\d{2}\s*[-~]\s*\d{4}-\d{2}-\d{2}', '', l).strip()
+            for w in words:
+                txt = w['text'].strip()
+                if txt == '상품코드':
+                    table_top_y = max(table_top_y, w['bottom'])
+                    code_x_max = w['x1'] + 25
+                    name_x_min = w['x1'] + 5
+                elif '상품명' in txt:
+                    name_x_min = min(name_x_min, w['x0'] - 10)
+                elif txt in ('Barcode', 'BOX바코드'):
+                    name_x_max = min(name_x_max, w['x0'] - 5)
+                elif txt == '발주수량':
+                    qty_x_min = w['x1'] + 2
+                elif '확정수량' in txt or '업체발주' in txt:
+                    qty_x_min = min(qty_x_min, w['x0'] - 8)
+                    qty_x_max = max(qty_x_max, w['x1'] + 12)
+                elif '최종' in txt or '입고수량' in txt:
+                    qty_x_max = min(qty_x_max, w['x0'] - 2)
+                elif txt == '합계' and w['top'] > table_top_y + 20:
+                    table_bottom_y = min(table_bottom_y, w['top'] - 3)
 
-                # 바코드(R로 시작하는 영숫자) + No + 발주수량 + 업체발주확정수량 라인 탐지
-                # 예: "R0131435556797 1 4 4 N" 또는 "R209893540003 6 86 86"
-                bc_qty_m = re.search(r'\bR[0-9A-Z]{8,}\b\s+(\d+)\s+(\d+)\s+(\d+)', l_no_date)
-                if bc_qty_m:
-                    confirmed_qty = int(bc_qty_m.group(3))
-                    before_bc = l_no_date[:bc_qty_m.start()].strip()
-                    if before_bc:
-                        name_parts.append(before_bc)
+            # 표 본문 영역 내 단어만 필터링
+            body_words = [
+                w for w in words
+                if table_top_y < w['top'] < table_bottom_y
+            ]
+
+            # 상품코드(7~10자리 숫자) 단어들을 Y좌표 순으로 정렬
+            code_words = sorted(
+                [w for w in body_words if re.fullmatch(r'\d{7,10}', w['text'].strip()) and w['x0'] <= code_x_max],
+                key=lambda w: w['top']
+            )
+
+            if not code_words:
+                continue
+
+            # 각 상품코드의 Y구간(현재 코드 ~ 다음 코드) 안에 있는 상품명과 확정수량 추출
+            for idx, cw in enumerate(code_words):
+                sku_code = cw['text'].strip()
+                if sku_code in seen_codes:
                     continue
 
-                # 바코드만 따로 있는 줄 (예: "R209893550004" 또는 "1R0150244266062")
-                if re.match(r'^[0-9]*R[0-9A-Z]{8,}$', l_no_date):
-                    continue
+                y_start = cw['top'] - 6
+                y_end = (code_words[idx + 1]['top'] - 6) if idx + 1 < len(code_words) else table_bottom_y
 
-                # 바코드 없이 숫자 3개(No, 발주수량, 확정수량)만 있는 줄 (예: "7 7 7" 또는 "12 15 0 N")
-                nums_only_m = re.match(r'^(\d+)\s+(\d+)\s+(\d+)(?:\s+[YNM])?$', l_no_date)
-                if nums_only_m:
-                    confirmed_qty = int(nums_only_m.group(3))
-                    continue
+                row_words = [w for w in body_words if y_start <= w['top'] < y_end]
 
-                # 상품명 중간에 숫자들이 끼어 있는 경우 (예: "2.4kg(6~7입) 4 4 4 Y")
-                inline_qty_m = re.search(r'\s+(\d+)\s+(\d+)\s+(\d+)(?:\s+[YNM])?$', l_no_date)
-                if inline_qty_m and confirmed_qty is None:
-                    confirmed_qty = int(inline_qty_m.group(3))
-                    before_nums = l_no_date[:inline_qty_m.start()].strip()
-                    if before_nums:
-                        name_parts.append(before_nums)
-                    continue
+                # 상품명 열 단어 수집 (위->아래, 좌->우 정렬)
+                name_words = sorted(
+                    [w for w in row_words if name_x_min <= (w['x0'] + w['x1']) / 2 <= name_x_max],
+                    key=lambda w: (round(w['top'] / 4), w['x0'])
+                )
+                raw_name = ' '.join(w['text'] for w in name_words)
+                cleaned_name = clean_product_name(raw_name)
+                weight_kg = extract_weight_kg(cleaned_name)
 
-                # 단독 Y / N / M 또는 날짜만 있던 줄 제외하고 상품명 조각 수집
-                cleaned_line = re.sub(r'\b[YNM]\b$', '', l_no_date).strip()
-                if cleaned_line and not cleaned_line.isdigit():
-                    name_parts.append(cleaned_line)
+                # 업체발주확정수량 열 단어 수집
+                qty_words = [
+                    w for w in row_words
+                    if qty_x_min <= (w['x0'] + w['x1']) / 2 <= qty_x_max and w['text'].strip().isdigit()
+                ]
+                confirmed_qty = int(qty_words[0]['text'].strip()) if qty_words else 0
 
-            cleaned_name = clean_product_name(' '.join(name_parts))
-            weight_kg = extract_weight_kg(cleaned_name)
-
-            if cleaned_name and confirmed_qty is not None:
-                seen_codes.add(sku_code)
-                items.append({
-                    'sku_code': sku_code,
-                    'sku_name': cleaned_name,
-                    'weight_kg': weight_kg,
-                    'qty': confirmed_qty,
-                })
+                if cleaned_name:
+                    seen_codes.add(sku_code)
+                    items.append({
+                        'sku_code': sku_code,
+                        'sku_name': cleaned_name,
+                        'weight_kg': weight_kg,
+                        'qty': confirmed_qty,
+                    })
 
         if not items:
-            raise ValueError(f'발주번호 {order_no} PDF에서 상품 목록을 추출하지 못했습니다.')
+            # 디버깅을 위해 추출된 첫 페이지 단어 샘플을 함께 표시
+            sample = ' / '.join(w['text'] for w in (pdf.pages[0].extract_words()[:25] if pdf.pages else []))
+            raise ValueError(f'발주번호 {order_no} PDF에서 상품 목록을 추출하지 못했습니다. (샘플: {sample})')
 
         return {
             'order_no': order_no,
             'delivery_date': delivery_date,
             'fc_name': fc_name,
             'items': items,
-        }
+        }    
 
 
 def get_gspread_client():
