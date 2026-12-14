@@ -101,7 +101,7 @@ def extract_weight_kg(product_name):
 
 
 def parse_coupang_order_pdf(file_bytes):
-    """쿠팡 거래명세서 PDF에서 바코드(R...) 및 헤더 위치를 기준으로 상품명·중량·확정수량을 정밀 추출"""
+    """쿠팡 거래명세서 PDF에서 바코드(R...) 위치를 기준점으로 삼아 전체 품목(14개)을 정밀 추출"""
     with pdfplumber.open(BytesIO(file_bytes)) as pdf:
         full_text = '\n'.join(page.extract_text() or '' for page in pdf.pages)
 
@@ -119,37 +119,6 @@ def parse_coupang_order_pdf(file_bytes):
         items = []
         seen_codes = set()
 
-        # 1페이지 헤더에서 각 열의 실제 X좌표 범위를 먼저 측정 (2페이지에서도 동일하게 재사용)
-        code_x_max = None
-        barcode_x_min = None
-        order_qty_x = None
-        confirm_qty_x = None
-        final_qty_x = None
-
-        for page in pdf.pages:
-            page_text = page.extract_text() or ''
-            if '업체 보관용' in page_text:
-                break
-            words = page.extract_words(keep_blank_chars=False, use_text_flow=False)
-            for w in words:
-                txt = w['text'].strip()
-                cx = (w['x0'] + w['x1']) / 2
-                if txt == '상품코드' and code_x_max is None:
-                    code_x_max = w['x1'] + 15
-                elif txt in ('Barcode', 'BOX바코드') and barcode_x_min is None:
-                    barcode_x_min = w['x0'] - 10
-                elif txt == '발주수량' and order_qty_x is None:
-                    order_qty_x = cx
-                elif '확정수량' in txt and confirm_qty_x is None:
-                    confirm_qty_x = cx
-                elif '입고수량' in txt and final_qty_x is None:
-                    final_qty_x = cx
-
-        if code_x_max is None:
-            code_x_max = 110.0
-        if barcode_x_min is None:
-            barcode_x_min = 320.0
-
         for page in pdf.pages:
             page_text = page.extract_text() or ''
             if '업체 보관용' in page_text:
@@ -159,42 +128,62 @@ def parse_coupang_order_pdf(file_bytes):
             if not words:
                 continue
 
+            # '합계' 행 이후 제외
             table_bottom_y = page.height
             for w in words:
-                if w['text'].strip() == '합계' and w['x0'] <= code_x_max + 30:
+                if w['text'].strip() == '합계' and w['x0'] < 180:
                     table_bottom_y = min(table_bottom_y, w['top'] - 3)
 
-            # 상품코드(7~10자리 숫자) 추출
-            code_words = sorted(
+            # 1페이지 상단 기본정보(발주정보) 영역 제외: '3. 상품정보' 또는 '상품코드' 아래부터 탐색
+            table_top_y = 0.0
+            for w in words:
+                txt = w['text'].strip()
+                if txt in ('상품정보', '상품코드', 'Barcode'):
+                    table_top_y = max(table_top_y, w['bottom'] - 2)
+
+            body_words = [w for w in words if table_top_y <= w['top'] < table_bottom_y]
+
+            # 각 품목마다 반드시 존재하는 바코드(R01..., R20..., R24..., R25...) 단어를 기준 앵커로 찾음
+            barcode_words = sorted(
                 [
-                    w for w in words
-                    if w['top'] < table_bottom_y
-                    and re.fullmatch(r'\d{7,10}', w['text'].strip())
-                    and w['text'].strip() != order_no
-                    and w['x0'] <= code_x_max
+                    w for w in body_words
+                    if re.fullmatch(r'[0-9]*R[0-9A-Z]{8,}', w['text'].strip())
                 ],
                 key=lambda w: w['top']
             )
 
-            if not code_words:
+            if not barcode_words:
                 continue
 
-            for idx, cw in enumerate(code_words):
-                sku_code = cw['text'].strip()
-                if sku_code in seen_codes:
+            for idx, bw in enumerate(barcode_words):
+                # 현재 바코드가 속한 행의 상·하 Y경계 계산 (이전 바코드와 다음 바코드의 중간 지점)
+                y_start = (barcode_words[idx - 1]['bottom'] + bw['top']) / 2 if idx > 0 else table_top_y
+                y_end = (bw['bottom'] + barcode_words[idx + 1]['top']) / 2 if idx + 1 < len(barcode_words) else table_bottom_y
+
+                row_words = [w for w in body_words if y_start <= (w['top'] + w['bottom']) / 2 < y_end]
+                bc_x0 = bw['x0']
+                bc_x1 = bw['x1']
+
+                # 바코드 왼쪽 영역에서 상품코드(7~10자리 숫자) 찾기
+                left_words = [w for w in row_words if w['x1'] <= bc_x0 + 5]
+                sku_code = None
+                code_x1 = 0.0
+                for lw in sorted(left_words, key=lambda w: w['x0']):
+                    t = lw['text'].strip()
+                    if re.fullmatch(r'\d{7,10}', t) and t != order_no:
+                        sku_code = t
+                        code_x1 = lw['x1']
+                        break
+
+                if not sku_code or sku_code in seen_codes:
                     continue
 
-                y_start = (code_words[idx - 1]['bottom'] + 2) if idx > 0 else (cw['top'] - 18)
-                y_end = (code_words[idx + 1]['top'] - 10) if idx + 1 < len(code_words) else table_bottom_y
-                row_words = [w for w in words if y_start <= w['top'] < y_end]
-
-                # 1) 상품명 추출: 상품코드 오른쪽 ~ 바코드(Barcode) 왼쪽 사이 단어만 수집
+                # 상품코드 오른쪽 ~ 바코드 왼쪽 사이의 모든 단어를 위->아래, 좌->우로 합쳐 상품명 생성
                 name_words = sorted(
                     [
-                        w for w in row_words
-                        if cw['x1'] + 2 <= w['x0']
-                        and w['x1'] <= barcode_x_min
-                        and not re.match(r'^[0-9]*R[0-9A-Z]{8,}$', w['text'].strip())
+                        w for w in left_words
+                        if w['x0'] >= code_x1 + 1
+                        and not re.fullmatch(r'[0-9]*R[0-9A-Z]{8,}', w['text'].strip())
                     ],
                     key=lambda w: (round(w['top'] / 4), w['x0'])
                 )
@@ -202,29 +191,20 @@ def parse_coupang_order_pdf(file_bytes):
                 cleaned_name = clean_product_name(raw_name)
                 weight_kg = extract_weight_kg(cleaned_name)
 
-                # 2) 업체발주확정수량 추출: 바코드 오른쪽 숫자 중 확정수량 열에 가장 가까운 숫자 선택
-                right_num_words = [
-                    w for w in row_words
-                    if w['x0'] >= barcode_x_min and w['text'].strip().isdigit()
-                ]
+                # 바코드 오른쪽 영역에서 숫자들을 X좌표 순(왼쪽->오른쪽)으로 정렬: [No, 발주수량, 업체발주확정수량]
+                right_nums = sorted(
+                    [
+                        w for w in row_words
+                        if w['x0'] >= bc_x1 - 2 and w['text'].strip().isdigit()
+                    ],
+                    key=lambda w: w['x0']
+                )
 
                 confirmed_qty = 0
-                if right_num_words:
-                    if confirm_qty_x is not None:
-                        candidates = [
-                            w for w in right_num_words
-                            if (order_qty_x is None or (w['x0'] + w['x1']) / 2 > order_qty_x + 10)
-                            and (final_qty_x is None or (w['x0'] + w['x1']) / 2 < final_qty_x - 5)
-                        ]
-                        if candidates:
-                            best_w = min(candidates, key=lambda w: abs(((w['x0'] + w['x1']) / 2) - confirm_qty_x))
-                            confirmed_qty = int(best_w['text'].strip())
-                    else:
-                        sorted_nums = sorted(right_num_words, key=lambda w: w['x0'])
-                        if len(sorted_nums) >= 3:
-                            confirmed_qty = int(sorted_nums[2]['text'].strip())
-                        elif len(sorted_nums) == 2:
-                            confirmed_qty = int(sorted_nums[1]['text'].strip())
+                if len(right_nums) >= 3:
+                    confirmed_qty = int(right_nums[2]['text'].strip())
+                elif len(right_nums) == 2:
+                    confirmed_qty = int(right_nums[1]['text'].strip())
 
                 if cleaned_name:
                     seen_codes.add(sku_code)
@@ -244,7 +224,6 @@ def parse_coupang_order_pdf(file_bytes):
             'fc_name': fc_name,
             'items': items,
         }
-
 
 def get_gspread_client():
     if 'gcp_service_account' not in st.secrets:
