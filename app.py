@@ -77,12 +77,10 @@ def col_idx_to_letter(idx):
 def clean_product_name(raw_name):
     """[로켓프레시][과일] 이웃마을 등 불필요한 태그 제거 및 깨진 괄호/줄바꿈 정리"""
     text = re.sub(r'\s+', ' ', str(raw_name or '')).strip()
-    # 깨진 대괄호([로켓프레시], 로켓프레시][과일] 등) 제거
     text = re.sub(r'\[?로켓프레시\]?', '', text)
     text = re.sub(r'\[(?:과일|광일|채소|신선)\]', '', text)
     text = re.sub(r'\[[^\]]*\]', '', text)
     text = text.replace('이웃마을', '')
-    # 앞쪽에 남은 닫는 괄호나 쉼표 정리
     text = re.sub(r'^[\]\)\s,]+', '', text)
     text = re.sub(r'\s+', ' ', text).strip()
     return text
@@ -101,8 +99,9 @@ def extract_weight_kg(product_name):
         return int(val) if val.is_integer() else val
     return 0
 
+
 def parse_coupang_order_pdf(file_bytes):
-    """쿠팡 거래명세서 PDF의 단어 X/Y 좌표를 기준으로 상품코드·상품명·업체발주확정수량 추출"""
+    """쿠팡 거래명세서 PDF의 단어 X/Y 좌표를 기준으로 전체 품목 및 확정수량 추출"""
     with pdfplumber.open(BytesIO(file_bytes)) as pdf:
         full_text = '\n'.join(page.extract_text() or '' for page in pdf.pages)
 
@@ -129,12 +128,12 @@ def parse_coupang_order_pdf(file_bytes):
             if not words:
                 continue
 
-            # 헤더 단어의 X좌표(열 위치) 동적 탐색
-            code_x_max = 110.0
-            name_x_min = 95.0
-            name_x_max = 270.0
-            qty_x_min = 340.0
-            qty_x_max = 435.0
+            # 열 X좌표 기준선 탐색
+            code_x_max = 155.0
+            name_x_min = 90.0
+            name_x_max = 285.0
+            qty_x_min = 345.0
+            qty_x_max = 445.0
             table_top_y = 0.0
             table_bottom_y = page.height
 
@@ -142,12 +141,10 @@ def parse_coupang_order_pdf(file_bytes):
                 txt = w['text'].strip()
                 if txt == '상품코드':
                     table_top_y = max(table_top_y, w['bottom'])
-                    code_x_max = w['x1'] + 25
-                    name_x_min = w['x1'] + 5
-                elif '상품명' in txt:
-                    name_x_min = min(name_x_min, w['x0'] - 10)
+                    code_x_max = max(code_x_max, w['x1'] + 35)
+                    name_x_min = w['x1'] + 3
                 elif txt in ('Barcode', 'BOX바코드'):
-                    name_x_max = min(name_x_max, w['x0'] - 5)
+                    name_x_max = min(name_x_max, w['x0'] - 3)
                 elif txt == '발주수량':
                     qty_x_min = w['x1'] + 2
                 elif '확정수량' in txt or '업체발주' in txt:
@@ -158,22 +155,25 @@ def parse_coupang_order_pdf(file_bytes):
                 elif txt == '합계' and w['top'] > table_top_y + 20:
                     table_bottom_y = min(table_bottom_y, w['top'] - 3)
 
-            # 표 본문 영역 내 단어만 필터링
             body_words = [
                 w for w in words
                 if table_top_y < w['top'] < table_bottom_y
             ]
 
-            # 상품코드(7~10자리 숫자) 단어들을 Y좌표 순으로 정렬
+            # 발주번호를 제외한 7~10자리 상품코드만 추출
             code_words = sorted(
-                [w for w in body_words if re.fullmatch(r'\d{7,10}', w['text'].strip()) and w['x0'] <= code_x_max],
+                [
+                    w for w in body_words
+                    if re.fullmatch(r'\d{7,10}', w['text'].strip())
+                    and w['text'].strip() != order_no
+                    and w['x0'] <= code_x_max
+                ],
                 key=lambda w: w['top']
             )
 
             if not code_words:
                 continue
 
-            # 각 상품코드의 Y구간(현재 코드 ~ 다음 코드) 안에 있는 상품명과 확정수량 추출
             for idx, cw in enumerate(code_words):
                 sku_code = cw['text'].strip()
                 if sku_code in seen_codes:
@@ -181,19 +181,22 @@ def parse_coupang_order_pdf(file_bytes):
 
                 y_start = cw['top'] - 6
                 y_end = (code_words[idx + 1]['top'] - 6) if idx + 1 < len(code_words) else table_bottom_y
-
                 row_words = [w for w in body_words if y_start <= w['top'] < y_end]
 
-                # 상품명 열 단어 수집 (위->아래, 좌->우 정렬)
+                # 상품명 열 추출 (바코드 R... 텍스트 제외)
                 name_words = sorted(
-                    [w for w in row_words if name_x_min <= (w['x0'] + w['x1']) / 2 <= name_x_max],
+                    [
+                        w for w in row_words
+                        if name_x_min <= (w['x0'] + w['x1']) / 2 <= name_x_max
+                        and not re.match(r'^[0-9]*R[0-9A-Z]{8,}$', w['text'].strip())
+                    ],
                     key=lambda w: (round(w['top'] / 4), w['x0'])
                 )
                 raw_name = ' '.join(w['text'] for w in name_words)
                 cleaned_name = clean_product_name(raw_name)
                 weight_kg = extract_weight_kg(cleaned_name)
 
-                # 업체발주확정수량 열 단어 수집
+                # 업체발주확정수량 추출 (0 포함)
                 qty_words = [
                     w for w in row_words
                     if qty_x_min <= (w['x0'] + w['x1']) / 2 <= qty_x_max and w['text'].strip().isdigit()
@@ -210,16 +213,14 @@ def parse_coupang_order_pdf(file_bytes):
                     })
 
         if not items:
-            # 디버깅을 위해 추출된 첫 페이지 단어 샘플을 함께 표시
-            sample = ' / '.join(w['text'] for w in (pdf.pages[0].extract_words()[:25] if pdf.pages else []))
-            raise ValueError(f'발주번호 {order_no} PDF에서 상품 목록을 추출하지 못했습니다. (샘플: {sample})')
+            raise ValueError(f'발주번호 {order_no} PDF에서 상품 목록을 추출하지 못했습니다.')
 
         return {
             'order_no': order_no,
             'delivery_date': delivery_date,
             'fc_name': fc_name,
             'items': items,
-        }    
+        }
 
 
 def get_gspread_client():
@@ -234,7 +235,7 @@ def get_gspread_client():
 
 
 def sync_orders_to_google_sheet(parsed_orders):
-    """파싱된 발주서 목록을 입고예정일 탭에 병합·정렬하여 구글 시트에 반영 (중복 발주번호 스킵)"""
+    """파싱된 발주서 목록을 입고예정일 탭 좌측 표(A~I열)에 정리하고 우측 K/L열과 연동"""
     gc = get_gspread_client()
     sh = gc.open_by_key(SPREADSHEET_ID)
 
@@ -303,7 +304,7 @@ def sync_orders_to_google_sheet(parsed_orders):
                     q_num = int(float(raw_q)) if raw_q.replace('.', '', 1).isdigit() else 0
                     existing_orders_map[h_val][pseudo_code] = q_num
 
-        # 이미 등록된 발주번호 목록 추출
+        # 이미 등록된 발주번호 확인 (중복 방지)
         existing_order_nos = set()
         for lbl in existing_orders_map:
             m = re.search(r'\((\d+)\)', lbl)
@@ -343,7 +344,6 @@ def sync_orders_to_google_sheet(parsed_orders):
                 }
                 existing_orders_map[target_label][code] = item['qty']
 
-        # 새로 추가된 발주가 하나도 없고 기존 시트라면 시트를 건드리지 않음
         if not is_new_sheet and not added_orders:
             results_summary.append({
                 'sheet_title': sheet_title,
@@ -355,7 +355,7 @@ def sync_orders_to_google_sheet(parsed_orders):
             })
             continue
 
-        # 상품코드 기준 오름차순 정렬 (숫자 우선)
+        # 상품코드 기준 오름차순 정렬
         sorted_codes = sorted(
             product_catalog.keys(),
             key=lambda c: (0, int(c)) if str(c).isdigit() else (1, str(c))
@@ -365,44 +365,39 @@ def sync_orders_to_google_sheet(parsed_orders):
         num_orders = max(len(order_labels), 1)
         num_products = len(sorted_codes)
 
+        # 좌측 표 열 위치 계산: A(1)=상품명, B(2)=단위무게, C(3)~=발주1..N, 다음=합계, 다음=무게
         first_order_col = 3
         last_order_col = first_order_col + num_orders - 1
         sum_col = last_order_col + 1
         weight_col = sum_col + 1
-        spacer_col = weight_col + 1
-        right_name_col = spacer_col + 1
-        right_qty_col = right_name_col + 1
 
-        sum_col_letter = col_idx_to_letter(sum_col)
-        weight_col_letter = col_idx_to_letter(weight_col)
         first_order_letter = col_idx_to_letter(first_order_col)
         last_order_letter = col_idx_to_letter(last_order_col)
-        right_name_letter = col_idx_to_letter(right_name_col)
-        right_qty_letter = col_idx_to_letter(right_qty_col)
+        sum_col_letter = col_idx_to_letter(sum_col)
+        weight_col_letter = col_idx_to_letter(weight_col)
 
-        clear_end_col = col_idx_to_letter(right_qty_col)
-        ws.batch_clear([f"A3:{clear_end_col}35"])
+        # 우측 파렛트 배분표(K열=구분, L열=수량)는 기존 위치 고정, 좌측 A~I열만 초기화
+        ws.batch_clear(["A3:I25"])
 
         updates = []
 
+        # 상단 날짜 갱신 (우측 파렛트 표 위 J2:N2)
         updates.append({
-            'range': f"{right_name_letter}2:{col_idx_to_letter(right_qty_col + 3)}2",
+            'range': 'J2:N2',
             'values': [[dotted_str, weekday_str, '쿠팡', kr_date_str, weekday_str]]
         })
 
+        # 좌측 표 3행 헤더 작성
         left_headers = ['', ''] + order_labels + ['합계', '무게']
         updates.append({
             'range': f"A3:{weight_col_letter}3",
             'values': [left_headers]
         })
-        updates.append({
-            'range': f"{right_name_letter}3:{right_qty_letter}3",
-            'values': [['상품명', '수량']]
-        })
 
+        # 4행부터 상품별 데이터 및 수식 작성 (우측 K4:L도 함께 업데이트)
         start_row = 4
         left_rows = []
-        right_rows = []
+        right_kl_rows = []
 
         for idx, code in enumerate(sorted_codes):
             r = start_row + idx
@@ -416,7 +411,7 @@ def sync_orders_to_google_sheet(parsed_orders):
             weight_formula = f"=B{r}*{sum_col_letter}{r}"
 
             left_rows.append([info['sku_name'], info['weight_kg']] + qty_cells + [sum_formula, weight_formula])
-            right_rows.append([f"=A{r}", f"={sum_col_letter}{r}"])
+            right_kl_rows.append([f"=A{r}", f"={sum_col_letter}{r}"])
 
         end_product_row = start_row + num_products - 1
         sum_row = end_product_row + 1
@@ -429,15 +424,15 @@ def sync_orders_to_google_sheet(parsed_orders):
         total_weight_formula = f"=SUM({weight_col_letter}{start_row}:{weight_col_letter}{end_product_row})"
 
         left_rows.append(['합계', ''] + order_sum_formulas + [total_qty_formula, total_weight_formula])
-        right_rows.append(['합계', f"=SUM({right_qty_letter}{start_row}:{right_qty_letter}{end_product_row})"])
 
         updates.append({
             'range': f"A{start_row}:{weight_col_letter}{sum_row}",
             'values': left_rows
         })
+        # 우측 K4:L17 영역의 상품명(=A4..)과 총수량(=D4..) 연동
         updates.append({
-            'range': f"{right_name_letter}{start_row}:{right_qty_letter}{sum_row}",
-            'values': right_rows
+            'range': f"K{start_row}:L{end_product_row}",
+            'values': right_kl_rows
         })
 
         ws.batch_update(updates, value_input_option='USER_ENTERED')
@@ -741,7 +736,7 @@ else:
                         st.error(f'구글 시트 반영 중 오류가 발생했습니다: {exc}')
 
     # ==========================================
-    # 탭 2: 직접 입력 (기존 기능 그대로 유지)
+    # 탭 2: 직접 입력
     # ==========================================
     with tab_manual:
         st.subheader('납품 기본정보')
