@@ -21,8 +21,17 @@ GITHUB_PRODUCTS_URL = 'https://raw.githubusercontent.com/ccfeel2-beep/coupangpal
 
 # 구글 시트 설정
 SPREADSHEET_ID = '1VRpilTQbfFwi96sAKx5VNvSd-KyXmq_uhuShAlOasBY'
-TEMPLATE_SHEET_NAME = '예시시트'
+TEMPLATE_SHEET_NAME = '12.16 예시'
+MAX_ORDERS_PER_SHEET = 5
 WEEKDAYS_KR = ['월요일', '화요일', '수요일', '목요일', '금요일', '토요일', '일요일']
+
+# 하단 바구니 계산 표 고정 품목 (품목명, 바구니당 입수량)
+BASKET_PRODUCTS = [
+    ('태국 남독마이 망고 1.1kg(4입)(S)', 4),
+    ('태국 남독마이 망고 900g (3입/팩)', 6),
+    ('태국 남독마이 망고,1.3kg(4입)(L),1개', 4),
+    ('태국 남독마이 망고 1.1kg (3입)(XL)', 6),
+]
 
 
 def norm(v):
@@ -66,7 +75,7 @@ def dotted_date(value):
 
 
 def col_idx_to_letter(idx):
-    """1-based 열 번호를 엑셀 열 문자(A, B, ..., AA)로 변환"""
+    """1-based 열 번호를 엑셀 열 문자(A, B, ..., AH)로 변환"""
     result = ''
     while idx > 0:
         idx, rem = divmod(idx - 1, 26)
@@ -75,14 +84,17 @@ def col_idx_to_letter(idx):
 
 
 def clean_product_name(raw_name):
-    """[로켓프레시][과일] 이웃마을 등 불필요한 태그 제거 및 깨진 괄호/줄바꿈 정리"""
+    """[로켓프레시][과일] 이웃마을 등 불필요한 태그 제거 및 공백/괄호 정리"""
     text = re.sub(r'\s+', ' ', str(raw_name or '')).strip()
-    text = re.sub(r'\[?로켓프레시\]?', '', text)
-    text = re.sub(r'\[(?:과일|광일|채소|신선)\]', '', text)
+    text = re.sub(r'\[?\s*로켓프레시\s*\]?', '', text)
+    text = re.sub(r'\[?\s*(?:과일|광일|채소|신선)\s*\]?', '', text)
     text = re.sub(r'\[[^\]]*\]', '', text)
     text = text.replace('이웃마을', '')
     text = re.sub(r'^[\]\)\s,]+', '', text)
     text = re.sub(r'\s+', ' ', text).strip()
+    # 괄호 앞뒤 불필요한 공백 정리 (예: "(3입 )" -> "(3입)")
+    text = re.sub(r'\(\s+', '(', text)
+    text = re.sub(r'\s+\)', ')', text)
     return text
 
 
@@ -98,31 +110,64 @@ def extract_weight_kg(product_name):
         val = round(float(g_match.group(1)) / 1000.0, 3)
         return int(val) if val.is_integer() else val
     return 0
+
+
 def parse_coupang_order_pdf(file_bytes):
-    """쿠팡 거래명세서 PDF 표에서 2번 열(상품코드 / 상품명 / R바코드) 구조를 직접 파싱"""
+    """
+    쿠팡 거래명세서 PDF 파싱 (단일 발주서 및 여러 발주서가 합쳐진 통합 PDF 모두 지원).
+    - 페이지별 발주번호를 기준으로 서로 다른 발주서를 자동 분리
+    - '업체 보관용' 중복 페이지 제외
+    - 3. 상품정보 표에서 2번 열(상품코드 / 상품명 / R바코드)과 오른쪽 확정수량을 정확히 매칭
+    """
+    orders_map = {}  # order_no -> {'order_no', 'delivery_date', 'fc_name', 'items', 'seen_codes'}
+    current_order_no = None
+    skip_supplier_copy = False
+
     with pdfplumber.open(BytesIO(file_bytes)) as pdf:
-        full_text = '\n'.join(page.extract_text() or '' for page in pdf.pages)
-
-        order_no_m = re.search(r'발주번호\s+(\d+)', full_text)
-        date_m = re.search(r'입고예정일\s+(\d{4}-\d{2}-\d{2})', full_text)
-        fc_m = re.search(r'FC명\s+([^\s]+)', full_text)
-
-        if not order_no_m or not date_m:
-            raise ValueError('PDF에서 발주번호 또는 입고예정일을 찾지 못했습니다.')
-
-        order_no = order_no_m.group(1).strip()
-        delivery_date = parse_date(date_m.group(1).strip())
-        fc_name = fc_m.group(1).strip() if fc_m else ''
-
-        items = []
-        seen_codes = set()
-
         for page in pdf.pages:
             page_text = page.extract_text() or ''
-            if '업체 보관용' in page_text:
-                break
 
-            # PDF 내 모든 표(table) 추출 (선 기반 + 텍스트 정렬 병행)
+            # 새 거래명세서 시작 여부 확인 ('쿠팡 제출용' 또는 '업체 보관용')
+            if '업체 보관용' in page_text:
+                skip_supplier_copy = True
+                continue
+            if '쿠팡 제출용' in page_text:
+                skip_supplier_copy = False
+
+            if skip_supplier_copy:
+                continue
+
+            # 페이지 내 발주번호 / 입고예정일 / FC명 갱신
+            order_no_m = re.search(r'발주번호\s+(\d+)', page_text)
+            date_m = re.search(r'입고예정일\s+(\d{4}-\d{2}-\d{2})', page_text)
+            fc_m = re.search(r'FC명\s+([^\s]+)', page_text)
+
+            if order_no_m:
+                current_order_no = order_no_m.group(1).strip()
+
+            if not current_order_no:
+                continue
+
+            if current_order_no not in orders_map:
+                if not date_m:
+                    continue
+                orders_map[current_order_no] = {
+                    'order_no': current_order_no,
+                    'delivery_date': parse_date(date_m.group(1).strip()),
+                    'fc_name': fc_m.group(1).strip() if fc_m else '',
+                    'items': [],
+                    'seen_codes': set(),
+                }
+            else:
+                if date_m:
+                    orders_map[current_order_no]['delivery_date'] = parse_date(date_m.group(1).strip())
+                if fc_m and not orders_map[current_order_no]['fc_name']:
+                    orders_map[current_order_no]['fc_name'] = fc_m.group(1).strip()
+
+            order_entry = orders_map[current_order_no]
+            seen_codes = order_entry['seen_codes']
+
+            # 표(Table) 단위 추출: 2번 열의 '상품코드 -> 상품명 -> R바코드' 블록과 오른쪽 수량 열 매칭
             tables = page.extract_tables() or []
             for tbl in tables:
                 for row in tbl:
@@ -130,40 +175,35 @@ def parse_coupang_order_pdf(file_bytes):
                         continue
                     cells = [str(c or '').strip() for c in row]
 
-                    # 각 셀을 검사해 '상품코드(7~10자리 숫자) -> 상품명 -> R바코드' 블록이 들어있는 셀(2번 열) 탐색
+                    # 상품코드(7~10자리 숫자)가 포함된 열(보통 2번 열) 찾기
                     target_cell_idx = None
-                    for idx, cell_text_val in enumerate(cells):
-                        lines = [ln.strip() for ln in cell_text_val.splitlines() if ln.strip()]
-                        if not lines:
-                            continue
-                        # 셀 안에 7~10자리 숫자(상품코드)가 포함되어 있는지 확인
-                        if any(re.fullmatch(r'\d{7,10}', ln) and ln != order_no for ln in lines):
+                    for idx, c_val in enumerate(cells):
+                        lines = [ln.strip() for ln in c_val.splitlines() if ln.strip()]
+                        if any(re.fullmatch(r'\d{7,10}', ln) and ln != current_order_no for ln in lines):
                             target_cell_idx = idx
                             break
 
                     if target_cell_idx is None:
                         continue
 
-                    # 2번 열 셀 내부의 줄들을 순회하며 (상품코드 / 상품명 / R바코드) 분리
                     cell_lines = [ln.strip() for ln in cells[target_cell_idx].splitlines() if ln.strip()]
                     i = 0
                     sub_items = []
                     while i < len(cell_lines):
                         ln = cell_lines[i]
-                        if re.fullmatch(r'\d{7,10}', ln) and ln != order_no:
+                        if re.fullmatch(r'\d{7,10}', ln) and ln != current_order_no:
                             sku_code = ln
                             name_lines = []
                             i += 1
-                            # 2번째 줄부터 R로 시작하는 줄(또는 다음 상품코드) 직전까지 상품명으로 수집
+                            # 2번째 줄부터 R로 시작하는 바코드 줄(또는 다음 상품코드) 직전까지 상품명으로 수집
                             while i < len(cell_lines):
                                 cur = cell_lines[i]
                                 if re.match(r'^[0-9]*R[0-9A-Z]{6,}', cur):
                                     i += 1
-                                    # 바코드가 두 줄(Barcode / BOX바코드)인 경우 연속 R줄 스킵
                                     while i < len(cell_lines) and re.match(r'^[0-9]*R[0-9A-Z]{6,}', cell_lines[i]):
                                         i += 1
                                     break
-                                if re.fullmatch(r'\d{7,10}', cur) and cur != order_no:
+                                if re.fullmatch(r'\d{7,10}', cur) and cur != current_order_no:
                                     break
                                 name_lines.append(cur)
                                 i += 1
@@ -182,21 +222,37 @@ def parse_coupang_order_pdf(file_bytes):
                     if not sub_items:
                         continue
 
-                    # 오른쪽 열들에서 업체발주확정수량 추출
-                    # 한 셀에 여러 품목이 줄바꿈으로 묶여 있는 경우(예: 44618715, 44618717)도 줄 순서대로 매칭
-                    right_cells = cells[target_cell_idx + 1:]
-                    qty_lists_per_col = []
-                    for rc in right_cells:
-                        nums = [int(t.strip().replace(',', '')) for t in rc.splitlines() if t.strip().replace(',', '').isdigit()]
-                        if nums:
-                            qty_lists_per_col.append(nums)
+                    # 오른쪽 열에서 숫자 리스트 추출:
+                    # 1번 열이 No인 경우 오른쪽 열은 [발주수량, 업체발주확정수량, 최종입고수량] -> index 1이 확정수량
+                    # 1번 열에 No가 없는 경우 오른쪽 열은 [No, 발주수량, 업체발주확정수량] -> index 2가 확정수량
+                    left_has_no = any(
+                        t.strip().isdigit()
+                        for lc in cells[:target_cell_idx]
+                        for t in lc.splitlines()
+                    )
 
-                    # 보통 오른쪽 숫자 열 순서: [No, 발주수량, 업체발주확정수량, ...] -> 3번째(index 2)가 확정수량
+                    right_cells = cells[target_cell_idx + 1:]
+                    qty_cols = []
+                    for rc in right_cells:
+                        nums = [
+                            int(t.strip().replace(',', ''))
+                            for t in rc.splitlines()
+                            if t.strip().replace(',', '').isdigit()
+                        ]
+                        if nums:
+                            qty_cols.append(nums)
+
                     confirmed_qtys = []
-                    if len(qty_lists_per_col) >= 3:
-                        confirmed_qtys = qty_lists_per_col[2]
-                    elif len(qty_lists_per_col) == 2:
-                        confirmed_qtys = qty_lists_per_col[1]
+                    if left_has_no:
+                        if len(qty_cols) >= 2:
+                            confirmed_qtys = qty_cols[1]
+                        elif len(qty_cols) == 1:
+                            confirmed_qtys = qty_cols[0]
+                    else:
+                        if len(qty_cols) >= 3:
+                            confirmed_qtys = qty_cols[2]
+                        elif len(qty_cols) == 2:
+                            confirmed_qtys = qty_cols[1]
 
                     for sub_idx, s_item in enumerate(sub_items):
                         code = s_item['sku_code']
@@ -204,23 +260,29 @@ def parse_coupang_order_pdf(file_bytes):
                             continue
                         seen_codes.add(code)
                         qty_val = confirmed_qtys[sub_idx] if sub_idx < len(confirmed_qtys) else 0
-                        items.append({
+                        order_entry['items'].append({
                             'sku_code': code,
                             'sku_name': s_item['sku_name'],
                             'weight_kg': s_item['weight_kg'],
                             'qty': qty_val,
                         })
 
-        if not items:
-            raise ValueError(f'발주번호 {order_no} PDF에서 상품 목록을 추출하지 못했습니다.')
+    result_orders = []
+    for o_no, entry in orders_map.items():
+        if entry['items']:
+            result_orders.append({
+                'order_no': entry['order_no'],
+                'delivery_date': entry['delivery_date'],
+                'fc_name': entry['fc_name'],
+                'items': entry['items'],
+            })
 
-        return {
-            'order_no': order_no,
-            'delivery_date': delivery_date,
-            'fc_name': fc_name,
-            'items': items,
-        }
-      
+    if not result_orders:
+        raise ValueError('PDF에서 유효한 발주번호 및 상품 목록을 추출하지 못했습니다.')
+
+    return result_orders
+
+
 def get_gspread_client():
     if 'gcp_service_account' not in st.secrets:
         raise ValueError('Streamlit Secrets에 [gcp_service_account] 설정이 없습니다.')
@@ -232,8 +294,147 @@ def get_gspread_client():
     return gspread.authorize(creds)
 
 
+def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_title_row, basket_start_row):
+    """
+    12.16 예시 시트 규격에 맞춰 줄무늬 배경색(흰색 / 연한 회색 교차) 및 테두리 적용
+    - 좌측 표: A{product_start_row}:J{sum_row - 1}
+    - 우측 파렛트 표: L{product_start_row}:AH{sum_row - 1}
+    """
+    sheet_id = ws.id
+    requests = []
+
+    white_bg = {'red': 1.0, 'green': 1.0, 'blue': 1.0}
+    zebra_bg = {'red': 0.949, 'green': 0.957, 'blue': 0.969}  # #F2F4F7 연한 회색
+    total_bg = {'red': 0.851, 'green': 0.882, 'blue': 0.949}  # #D9E1F2 합계 행 배경
+    thin_border = {
+        'style': 'SOLID',
+        'width': 1,
+        'color': {'red': 0.75, 'green': 0.75, 'blue': 0.75}
+    }
+
+    # 1) 상품 행 교차 색상(줄무늬) 및 테두리 적용 (좌측 A~J, 우측 L~AH)
+    for idx in range(num_products):
+        r_zero = (product_start_row - 1) + idx
+        bg = white_bg if idx % 2 == 0 else zebra_bg
+        for start_c, end_c in [(0, 10), (11, 34)]:  # A:J (0~10), L:AH (11~34)
+            requests.append({
+                'repeatCell': {
+                    'range': {
+                        'sheetId': sheet_id,
+                        'startRowIndex': r_zero,
+                        'endRowIndex': r_zero + 1,
+                        'startColumnIndex': start_c,
+                        'endColumnIndex': end_c,
+                    },
+                    'cell': {
+                        'userEnteredFormat': {
+                            'backgroundColor': bg,
+                            'borders': {
+                                'top': thin_border,
+                                'bottom': thin_border,
+                                'left': thin_border,
+                                'right': thin_border,
+                            }
+                        }
+                    },
+                    'fields': 'userEnteredFormat(backgroundColor,borders)'
+                }
+            })
+
+    # 2) 합계 행 스타일 (A:J, L:AH)
+    sum_r_zero = sum_row - 1
+    for start_c, end_c in [(0, 10), (11, 34)]:
+        requests.append({
+            'repeatCell': {
+                'range': {
+                    'sheetId': sheet_id,
+                    'startRowIndex': sum_r_zero,
+                    'endRowIndex': sum_r_zero + 1,
+                    'startColumnIndex': start_c,
+                    'endColumnIndex': end_c,
+                },
+                'cell': {
+                    'userEnteredFormat': {
+                        'backgroundColor': total_bg,
+                        'textFormat': {'bold': True},
+                        'borders': {
+                            'top': thin_border,
+                            'bottom': thin_border,
+                            'left': thin_border,
+                            'right': thin_border,
+                        }
+                    }
+                },
+                'fields': 'userEnteredFormat(backgroundColor,textFormat.bold,borders)'
+            }
+        })
+
+    # 3) 하단 과일팩 바구니 표 스타일 (B~E열)
+    b_head_zero = basket_title_row - 1
+    b_end_zero = basket_start_row - 1 + len(BASKET_PRODUCTS)
+    requests.append({
+        'repeatCell': {
+            'range': {
+                'sheetId': sheet_id,
+                'startRowIndex': b_head_zero,
+                'endRowIndex': b_head_zero + 1,
+                'startColumnIndex': 1,
+                'endColumnIndex': 5,
+            },
+            'cell': {
+                'userEnteredFormat': {
+                    'backgroundColor': total_bg,
+                    'textFormat': {'bold': True},
+                    'borders': {
+                        'top': thin_border,
+                        'bottom': thin_border,
+                        'left': thin_border,
+                        'right': thin_border,
+                    }
+                }
+            },
+            'fields': 'userEnteredFormat(backgroundColor,textFormat.bold,borders)'
+        }
+    })
+    for idx in range(len(BASKET_PRODUCTS)):
+        r_zero = (basket_start_row - 1) + idx
+        bg = white_bg if idx % 2 == 0 else zebra_bg
+        requests.append({
+            'repeatCell': {
+                'range': {
+                    'sheetId': sheet_id,
+                    'startRowIndex': r_zero,
+                    'endRowIndex': r_zero + 1,
+                    'startColumnIndex': 1,
+                    'endColumnIndex': 5,
+                },
+                'cell': {
+                    'userEnteredFormat': {
+                        'backgroundColor': bg,
+                        'borders': {
+                            'top': thin_border,
+                            'bottom': thin_border,
+                            'left': thin_border,
+                            'right': thin_border,
+                        }
+                    }
+                },
+                'fields': 'userEnteredFormat(backgroundColor,borders)'
+            }
+        })
+
+    if requests:
+        ws.spreadsheet.batch_update({'requests': requests})
+
+
 def sync_orders_to_google_sheet(parsed_orders):
-    """파싱된 발주서 목록을 입고예정일 탭 좌측 표(A~I열)에 정리하고 우측 K/L열과 연동"""
+    """
+    12.16 예시 시트 구조를 그대로 복제·유지하면서 입고예정일 탭에 발주 데이터 반영:
+    - A: 상품코드(오름차순), B: 상품명, C: 개당무게, D~H: 발주1~발주5, I: 합계, J: 무게
+    - L2: 입고예정일, M2: 요일
+    - L4~: =B4~ (상품명), M4~: =I4~ (수량합계), AH4~: =M4-SUM(N4:AG4) (남은양)
+    - 하단 표: 태국 남독마이 망고 4종 바구니 필요 개수 자동 계산
+    """
     gc = get_gspread_client()
     sh = gc.open_by_key(SPREADSHEET_ID)
 
@@ -248,7 +449,6 @@ def sync_orders_to_google_sheet(parsed_orders):
         sheet_title = f"{d.month}.{d.day}"
         weekday_str = WEEKDAYS_KR[d.weekday()]
         dotted_str = f"{d.year}. {d.month}. {d.day}"
-        kr_date_str = f"{d.month}월 {d.day}일"
 
         existing_titles = [ws.title for ws in sh.worksheets()]
         is_new_sheet = sheet_title not in existing_titles
@@ -267,80 +467,75 @@ def sync_orders_to_google_sheet(parsed_orders):
 
         all_values = ws.get_all_values()
 
-        existing_orders_map = {}  # order_label -> {sku_code: qty}
+        # 기존 데이터 로드 (기존 탭에 이미 발주 데이터가 들어있는 경우)
+        order_slots = []          # [{'label': '발주1(150095673)', 'order_no': '150095673', 'qtys': {sku_code: qty}}]
         product_catalog = {}      # sku_code -> {'sku_name': ..., 'weight_kg': ...}
 
         if not is_new_sheet and len(all_values) >= 4:
-            header_row = all_values[2]  # 3행
-            order_cols = []
-            for c_idx in range(2, len(header_row)):
+            header_row = all_values[2]  # 3행: A=상품코드, B=상품명, C=개당무게, D~H=발주1~5
+            slot_cols = []
+            for c_idx in range(3, min(8, len(header_row))):  # D(3) ~ H(7)
                 h_val = str(header_row[c_idx]).strip()
-                if h_val == '합계':
-                    break
-                if h_val:
-                    order_cols.append((c_idx, h_val))
-                    existing_orders_map[h_val] = {}
+                m_no = re.search(r'\((\d+)\)', h_val)
+                if m_no:
+                    o_no = m_no.group(1)
+                    slot_cols.append((c_idx, len(order_slots)))
+                    order_slots.append({'label': h_val, 'order_no': o_no, 'qtys': {}})
 
             for r_idx in range(3, len(all_values)):
                 row = all_values[r_idx]
-                p_name = str(row[0]).strip() if len(row) > 0 else ''
-                if not p_name or p_name == '합계':
+                col_a = str(row[0]).strip() if len(row) > 0 else ''
+                col_b = str(row[1]).strip() if len(row) > 1 else ''
+                if col_a == '합계' or col_b == '합계' or (not col_a and not col_b):
                     break
-                w_val = str(row[1]).strip() if len(row) > 1 else '0'
+                sku_c = col_a if col_a else f"EXIST_{r_idx:04d}_{col_b}"
+                w_val = str(row[2]).strip() if len(row) > 2 else '0'
                 try:
-                    w_num = float(w_val) if w_val else extract_weight_kg(p_name)
+                    w_num = float(w_val) if w_val else extract_weight_kg(col_b)
                 except ValueError:
-                    w_num = extract_weight_kg(p_name)
+                    w_num = extract_weight_kg(col_b)
 
-                pseudo_code = f"EXIST_{r_idx:04d}_{p_name}"
-                product_catalog[pseudo_code] = {
-                    'sku_name': p_name,
+                product_catalog[sku_c] = {
+                    'sku_name': col_b,
                     'weight_kg': int(w_num) if float(w_num).is_integer() else w_num,
                 }
-                for c_idx, h_val in order_cols:
+                for c_idx, slot_idx in slot_cols:
                     raw_q = str(row[c_idx]).strip() if len(row) > c_idx else ''
                     q_num = int(float(raw_q)) if raw_q.replace('.', '', 1).isdigit() else 0
-                    existing_orders_map[h_val][pseudo_code] = q_num
+                    order_slots[slot_idx]['qtys'][sku_c] = q_num
 
-        # 이미 등록된 발주번호 확인 (중복 방지)
-        existing_order_nos = set()
-        for lbl in existing_orders_map:
-            m = re.search(r'\((\d+)\)', lbl)
-            if m:
-                existing_order_nos.add(m.group(1))
-
+        existing_order_nos = {s['order_no'] for s in order_slots}
         added_orders = []
         skipped_orders = []
+        overflow_orders = []
 
         for order in orders:
             order_no = order['order_no']
             if order_no in existing_order_nos:
                 skipped_orders.append(order_no)
                 continue
+            if len(order_slots) >= MAX_ORDERS_PER_SHEET:
+                overflow_orders.append(order_no)
+                continue
 
             existing_order_nos.add(order_no)
             added_orders.append(order_no)
-            next_num = len(existing_orders_map) + 1
-            target_label = f"발주{next_num}({order_no})"
-            existing_orders_map[target_label] = {}
+            slot_num = len(order_slots) + 1
+            new_slot = {
+                'label': f"발주{slot_num}({order_no})",
+                'order_no': order_no,
+                'qtys': {},
+            }
 
             for item in order['items']:
                 code = item['sku_code']
-                matched_old = [
-                    k for k, v in product_catalog.items()
-                    if k.startswith('EXIST_') and norm(v['sku_name']) == norm(item['sku_name'])
-                ]
-                for old_k in matched_old:
-                    for lbl in existing_orders_map:
-                        if old_k in existing_orders_map[lbl]:
-                            existing_orders_map[lbl][code] = existing_orders_map[lbl].pop(old_k)
-                    del product_catalog[old_k]
-
                 product_catalog[code] = {
                     'sku_name': item['sku_name'],
                     'weight_kg': item['weight_kg'],
                 }
-                existing_orders_map[target_label][code] = item['qty']
+                new_slot['qtys'][code] = item['qty']
+
+            order_slots.append(new_slot)
 
         if not is_new_sheet and not added_orders:
             results_summary.append({
@@ -348,7 +543,8 @@ def sync_orders_to_google_sheet(parsed_orders):
                 'is_new': False,
                 'added_orders': [],
                 'skipped_orders': skipped_orders,
-                'order_count': len(existing_orders_map),
+                'overflow_orders': overflow_orders,
+                'order_count': len(order_slots),
                 'product_count': len(product_catalog),
             })
             continue
@@ -358,89 +554,125 @@ def sync_orders_to_google_sheet(parsed_orders):
             product_catalog.keys(),
             key=lambda c: (0, int(c)) if str(c).isdigit() else (1, str(c))
         )
-
-        order_labels = list(existing_orders_map.keys())
-        num_orders = max(len(order_labels), 1)
         num_products = len(sorted_codes)
+        start_row = 4
+        end_product_row = start_row + num_products - 1
+        sum_row = end_product_row + 1
+        basket_title_row = sum_row + 2
+        basket_start_row = basket_title_row + 1
 
-        # 좌측 표 열 위치 계산: A(1)=상품명, B(2)=단위무게, C(3)~=발주1..N, 다음=합계, 다음=무게
-        first_order_col = 3
-        last_order_col = first_order_col + num_orders - 1
-        sum_col = last_order_col + 1
-        weight_col = sum_col + 1
-
-        first_order_letter = col_idx_to_letter(first_order_col)
-        last_order_letter = col_idx_to_letter(last_order_col)
-        sum_col_letter = col_idx_to_letter(sum_col)
-        weight_col_letter = col_idx_to_letter(weight_col)
-
-        # 좌측 A~I열 초기화 (우측 파렛트 표 K/L열은 기존 서식 유지)
-        ws.batch_clear(["A3:I25"])
+        # 기존 예시 잔여 데이터 초기화 (A3:M35 및 L4:M35, AH4:AH35)
+        ws.batch_clear(["A3:J35", "L4:M35", "AH4:AH35"])
 
         updates = []
 
-        # 상단 날짜 갱신 (우측 파렛트 표 위 J2:N2)
+        # 1) 상단 날짜 및 요일 (L2, M2) + A2:C2 기본 정보 유지
         updates.append({
-            'range': 'J2:N2',
-            'values': [[dotted_str, weekday_str, '쿠팡', kr_date_str, weekday_str]]
+            'range': 'A2:C2',
+            'values': [[dotted_str, weekday_str, '쿠팡']]
+        })
+        updates.append({
+            'range': 'L2:N2',
+            'values': [[dotted_str, weekday_str, '쿠팡']]
         })
 
-        # 좌측 표 3행 헤더 작성
-        left_headers = ['', ''] + order_labels + ['합계', '무게']
+        # 2) 3행 헤더 (A3:J3) - 발주1 ~ 발주5 고정 5칸
+        order_headers = []
+        for idx in range(MAX_ORDERS_PER_SHEET):
+            if idx < len(order_slots):
+                order_headers.append(order_slots[idx]['label'])
+            else:
+                order_headers.append(f"발주{idx + 1}")
+
         updates.append({
-            'range': f"A3:{weight_col_letter}3",
-            'values': [left_headers]
+            'range': 'A3:J3',
+            'values': [['상품코드', '상품명', '개당무게'] + order_headers + ['합계', '무게']]
         })
 
-        # 4행부터 상품별 데이터 및 수식 작성 (우측 K4:L도 함께 연동)
-        start_row = 4
+        # 3) 상품별 행 (4행~) 및 우측 L/M/AH 수식
         left_rows = []
-        right_kl_rows = []
+        right_lm_rows = []
+        right_ah_rows = []
 
         for idx, code in enumerate(sorted_codes):
             r = start_row + idx
             info = product_catalog[code]
             qty_cells = []
-            for lbl in order_labels:
-                q = existing_orders_map[lbl].get(code, 0)
-                qty_cells.append(q if q > 0 else '')
+            for s_idx in range(MAX_ORDERS_PER_SHEET):
+                if s_idx < len(order_slots):
+                    q = order_slots[s_idx]['qtys'].get(code, 0)
+                    qty_cells.append(q if q > 0 else '')
+                else:
+                    qty_cells.append('')
 
-            sum_formula = f"=SUM({first_order_letter}{r}:{last_order_letter}{r})"
-            weight_formula = f"=B{r}*{sum_col_letter}{r}"
+            sum_formula = f"=SUM(D{r}:H{r})"
+            weight_formula = f"=C{r}*I{r}"
+            left_rows.append([code, info['sku_name'], info['weight_kg']] + qty_cells + [sum_formula, weight_formula])
 
-            left_rows.append([info['sku_name'], info['weight_kg']] + qty_cells + [sum_formula, weight_formula])
-            right_kl_rows.append([f"=A{r}", f"={sum_col_letter}{r}"])
+            # 우측 파렛트 표: L열=상품명(=B4), M열=수량(=I4), AH열=남은양(=M4-SUM(N4:AG4))
+            right_lm_rows.append([f"=B{r}", f"=I{r}"])
+            right_ah_rows.append([f"=M{r}-SUM(N{r}:AG{r})"])
 
-        end_product_row = start_row + num_products - 1
-        sum_row = end_product_row + 1
-
+        # 합계 행 (sum_row)
         order_sum_formulas = [
             f"=SUM({col_idx_to_letter(c)}{start_row}:{col_idx_to_letter(c)}{end_product_row})"
-            for c in range(first_order_col, last_order_col + 1)
+            for c in range(4, 9)  # D(4) ~ H(8)
         ]
-        total_qty_formula = f"=SUM({sum_col_letter}{start_row}:{sum_col_letter}{end_product_row})"
-        total_weight_formula = f"=SUM({weight_col_letter}{start_row}:{weight_col_letter}{end_product_row})"
+        total_qty_formula = f"=SUM(I{start_row}:I{end_product_row})"
+        total_weight_formula = f"=SUM(J{start_row}:J{end_product_row})"
+        left_rows.append(['', '합계', ''] + order_sum_formulas + [total_qty_formula, total_weight_formula])
 
-        left_rows.append(['합계', ''] + order_sum_formulas + [total_qty_formula, total_weight_formula])
+        # 우측 파렛트 표 합계 행 (L{sum_row}:AH{sum_row})
+        pallet_col_sums = [
+            f"=SUM({col_idx_to_letter(c)}{start_row}:{col_idx_to_letter(c)}{end_product_row})"
+            for c in range(13, 35)  # M(13) ~ AH(34)
+        ]
 
         updates.append({
-            'range': f"A{start_row}:{weight_col_letter}{sum_row}",
+            'range': f"A{start_row}:J{sum_row}",
             'values': left_rows
         })
-        # 우측 K4:L17 영역의 상품명(=A4..)과 총수량(=D4..) 연동
         updates.append({
-            'range': f"K{start_row}:L{end_product_row}",
-            'values': right_kl_rows
+            'range': f"L{start_row}:M{end_product_row}",
+            'values': right_lm_rows
+        })
+        updates.append({
+            'range': f"AH{start_row}:AH{end_product_row}",
+            'values': right_ah_rows
+        })
+        updates.append({
+            'range': f"L{sum_row}:AH{sum_row}",
+            'values': [['합계'] + pallet_col_sums]
+        })
+
+        # 4) 하단 과일팩 바구니 계산 표 (태국 남독마이 망고 4종)
+        basket_rows = [
+            ['상품명', '발주수량', '바구니에 들어가는 갯수', '필요 바구니 갯수']
+        ]
+        for b_idx, (b_name, cap_per_basket) in enumerate(BASKET_PRODUCTS):
+            br = basket_start_row + b_idx
+            # 위쪽 표 B열에서 상품명이 일치하는 행의 I열(발주수량 합계)을 자동으로 가져옴
+            qty_lookup_formula = f'=SUMIF($B${start_row}:$B${end_product_row}, B{br}, $I${start_row}:$I${end_product_row})'
+            need_basket_formula = f'=ROUNDUP(C{br}/D{br}, 0)'
+            basket_rows.append([b_name, qty_lookup_formula, cap_per_basket, need_basket_formula])
+
+        updates.append({
+            'range': f"B{basket_title_row}:E{basket_start_row + len(BASKET_PRODUCTS) - 1}",
+            'values': basket_rows
         })
 
         ws.batch_update(updates, value_input_option='USER_ENTERED')
+
+        # 줄무늬 배경색 및 테두리 서식 적용
+        apply_sheet_formatting(ws, start_row, num_products, sum_row, basket_title_row, basket_start_row)
 
         results_summary.append({
             'sheet_title': sheet_title,
             'is_new': is_new_sheet,
             'added_orders': added_orders,
             'skipped_orders': skipped_orders,
-            'order_count': len(order_labels),
+            'overflow_orders': overflow_orders,
+            'order_count': len(order_slots),
             'product_count': num_products,
         })
 
@@ -674,10 +906,10 @@ else:
     # ==========================================
     with tab_pdf_sheet:
         st.subheader('쿠팡 거래명세서(발주서) PDF → 구글 시트 자동 등록')
-        st.write('발주서 PDF를 1개 이상 업로드하면 입고예정일 탭을 자동으로 생성하고, 새로운 발주번호만 상품코드 오름차순으로 추가합니다.')
+        st.write('개별 발주서 PDF 여러 개 또는 여러 발주서가 합쳐진 통합 PDF를 업로드하면 발주번호별로 자동 구분하여 입고예정일 탭(최대 발주1~5)에 반영합니다.')
 
         uploaded_pdfs = st.file_uploader(
-            '쿠팡 발주서 PDF 선택 (여러 개 동시 선택 가능)',
+            '쿠팡 발주서 PDF 선택 (개별 파일 여러 개 또는 통합 파일 1개 모두 가능)',
             type=['pdf'],
             accept_multiple_files=True,
             key='coupang_pdf_upload'
@@ -689,12 +921,13 @@ else:
             parse_errors = []
             for pdf_file in uploaded_pdfs:
                 try:
-                    parsed = parse_coupang_order_pdf(pdf_file.getvalue())
-                    if parsed['order_no'] in seen_upload_nos:
-                        st.warning(f"{pdf_file.name}: 발주번호 {parsed['order_no']}가 중복 선택되어 1건만 반영합니다.")
-                        continue
-                    seen_upload_nos.add(parsed['order_no'])
-                    parsed_list.append(parsed)
+                    extracted_orders = parse_coupang_order_pdf(pdf_file.getvalue())
+                    for parsed in extracted_orders:
+                        if parsed['order_no'] in seen_upload_nos:
+                            st.warning(f"{pdf_file.name}: 발주번호 {parsed['order_no']}가 중복 포함되어 1건만 반영합니다.")
+                            continue
+                        seen_upload_nos.add(parsed['order_no'])
+                        parsed_list.append(parsed)
                 except Exception as e:
                     parse_errors.append(f"{pdf_file.name}: {e}")
 
@@ -710,7 +943,7 @@ else:
                             {
                                 '상품코드': it['sku_code'],
                                 '정제된 상품명': it['sku_name'],
-                                '단위무게(kg)': it['weight_kg'],
+                                '개당무게(kg)': it['weight_kg'],
                                 '업체발주확정수량': it['qty']
                             }
                             for it in p_order['items']
@@ -729,6 +962,9 @@ else:
                             if s['skipped_orders']:
                                 skipped_str = ', '.join(s['skipped_orders'])
                                 st.info(f"[{s['sheet_title']}] 이미 등록된 발주번호({skipped_str})는 중복 추가하지 않고 건너뛰었습니다.")
+                            if s.get('overflow_orders'):
+                                ov_str = ', '.join(s['overflow_orders'])
+                                st.warning(f"[{s['sheet_title']}] 최대 발주 개수(5개)를 초과하여 다음 발주번호는 추가되지 않았습니다: {ov_str}")
                         st.markdown(f"[👉 쿠팡발주계산 구글 시트 바로 열기](https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/edit)")
                     except Exception as exc:
                         st.error(f'구글 시트 반영 중 오류가 발생했습니다: {exc}')
