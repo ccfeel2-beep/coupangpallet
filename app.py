@@ -201,7 +201,7 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
     12.16 예시 시트 규격에 맞춰 서식 정리:
     - 상품 데이터 행(4행~합계 전행)의 굵은 글씨(bold) 초기화 및 교차 줄무늬 배경색 적용
     - I열(합계)은 숫자 강조를 위해 굵게 유지
-    - 하단 바구니 표는 24번 행(대표 서식)을 기준으로 22~25번 행 모두 동일 서식 및 행 높이 적용
+    - 하단 바구니 표는 24번 행(대표 서식)을 기준으로 데이터 행 + 합계 행 모두 동일 서식 및 행 높이 적용
     """
     sheet_id = ws.id
     requests = []
@@ -215,7 +215,7 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
         'color': {'red': 0.75, 'green': 0.75, 'blue': 0.75}
     }
 
-    # 1) 상품 데이터 행 교차 줄무늬 + bold 초기화 (L16:AH16 등이 굵게 남지 않도록 처리)
+    # 1) 상품 데이터 행 교차 줄무늬 + bold 초기화
     for idx in range(num_products):
         r_zero = (product_start_row - 1) + idx
         bg = white_bg if idx % 2 == 0 else zebra_bg
@@ -292,13 +292,13 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
             }
         })
 
-    # 3) 하단 바구니 표 서식 통일: 24번 행(대표 서식, index 23)의 서식을 데이터 행 전체에 복사
+    # 3) 하단 바구니 표 서식 통일: 24번 행(대표 서식)의 서식을 데이터 행 + 합계 행 전체에 복사
     b_head_zero = basket_title_row - 1
     b_first_zero = basket_start_row - 1
-    b_last_zero = b_first_zero + len(BASKET_PRODUCTS)
+    b_total_end_zero = b_first_zero + len(BASKET_PRODUCTS) + 1  # 데이터 4행 + 합계 1행
     ref_row_zero = 23  # 24번 행 (0-based index 23)
 
-    # 헤더 행(21번 행) 스타일
+    # 헤더 행 스타일
     requests.append({
         'repeatCell': {
             'range': {
@@ -324,7 +324,7 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
         }
     })
 
-    # 24번 행 서식을 22~25번 행 전체에 붙여넣기 (23번 행 포함 모든 행 서식 동일화)
+    # 24번 행 서식을 바구니 데이터 행 + 합계 행 전체에 붙여넣기
     requests.append({
         'copyPaste': {
             'source': {
@@ -337,7 +337,7 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
             'destination': {
                 'sheetId': sheet_id,
                 'startRowIndex': b_first_zero,
-                'endRowIndex': b_last_zero,
+                'endRowIndex': b_total_end_zero,
                 'startColumnIndex': 1,
                 'endColumnIndex': 5,
             },
@@ -346,14 +346,14 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
         }
     })
 
-    # 22~25번 행 높이도 동일하게 맞춤 (24px)
+    # 바구니 데이터 행 + 합계 행 높이 동일하게 맞춤 (24px)
     requests.append({
         'updateDimensionProperties': {
             'range': {
                 'sheetId': sheet_id,
                 'dimension': 'ROWS',
                 'startIndex': b_first_zero,
-                'endIndex': b_last_zero,
+                'endIndex': b_total_end_zero,
             },
             'properties': {
                 'pixelSize': 24
@@ -373,7 +373,7 @@ def sync_orders_to_google_sheet(parsed_orders):
     - L2: 입고예정일, M2: 요일
     - L4~: =B4~ (상품명), M4~: =I4~ (수량합계), AH4~: =M4-SUM(N4:AG4) (남은양)
     - N4:AG (파렛트 1~20번 입력 칸)는 새 시트 생성 시 깨끗하게 비워둠
-    - 하단 표: 태국 남독마이 망고 4종 바구니 필요 개수 자동 계산
+    - 하단 표: 태국 남독마이 망고 4종 바구니 필요 개수 및 합계 자동 계산
     """
     gc = get_gspread_client()
     sh = gc.open_by_key(SPREADSHEET_ID)
@@ -500,6 +500,8 @@ def sync_orders_to_google_sheet(parsed_orders):
         sum_row = end_product_row + 1
         basket_title_row = sum_row + 2
         basket_start_row = basket_title_row + 1
+        basket_end_row = basket_start_row + len(BASKET_PRODUCTS) - 1
+        basket_sum_row = basket_end_row + 1
 
         # 기존 예시 잔여 데이터 초기화 (새 시트일 때는 파렛트 입력 칸 N4:AG35도 함께 비움)
         clear_ranges = ["A3:J35", "L4:M35", "AH4:AH35"]
@@ -588,7 +590,7 @@ def sync_orders_to_google_sheet(parsed_orders):
             'values': [['합계'] + pallet_col_sums]
         })
 
-        # 4) 하단 과일팩 바구니 계산 표 (태국 남독마이 망고 4종)
+        # 4) 하단 과일팩 바구니 계산 표 (태국 남독마이 망고 4종 + 합계 행)
         basket_rows = [
             ['상품명', '발주수량', '바구니에 들어가는 갯수', '필요 바구니 갯수']
         ]
@@ -598,14 +600,17 @@ def sync_orders_to_google_sheet(parsed_orders):
             need_basket_formula = f'=ROUNDUP(C{br}/D{br}, 0)'
             basket_rows.append([b_name, qty_lookup_formula, cap_per_basket, need_basket_formula])
 
+        # 바구니 표 마지막 줄: D열 '합계', E열 '=SUM(E시작행:E끝행)'
+        basket_rows.append(['', '', '합계', f'=SUM(E{basket_start_row}:E{basket_end_row})'])
+
         updates.append({
-            'range': f"B{basket_title_row}:E{basket_start_row + len(BASKET_PRODUCTS) - 1}",
+            'range': f"B{basket_title_row}:E{basket_sum_row}",
             'values': basket_rows
         })
 
         ws.batch_update(updates, value_input_option='USER_ENTERED')
 
-        # 서식 정리 (줄무늬, L16:AH16 bold 해제, 24번 행 서식 복사)
+        # 서식 정리
         apply_sheet_formatting(ws, start_row, num_products, sum_row, basket_title_row, basket_start_row)
 
         results_summary.append({
