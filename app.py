@@ -402,6 +402,7 @@ def sync_orders_to_google_sheet(parsed_orders):
                 insert_sheet_index=0,
                 new_sheet_name=sheet_title,
             )
+            ws.show()
         else:
             ws = sh.worksheet(sheet_title)
 
