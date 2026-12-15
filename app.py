@@ -56,7 +56,6 @@ def parse_date(value):
     if isinstance(value, date):
         return value
     text = str(value or '').strip()
-    # '2026/12/17 00:00:00' 같은 시간 포함 문자열에서 앞 날짜만 우선 추출
     date_part_m = re.search(r'(\d{4}[-./]\d{1,2}[-./]\d{1,2})', text)
     if date_part_m:
         text = date_part_m.group(1)
@@ -122,7 +121,6 @@ def parse_coupang_order_excel(file_bytes):
     - F13: 입고예정일시
     - C13: 물류센터명
     - A20 표 아래(22행~): B열=상품코드, C열=상품명, H열=업체납품가능수량
-    (엑셀 안에 시트가 여러 개인 경우 시트별로 발주서를 모두 추출)
     """
     wb = openpyxl.load_workbook(BytesIO(file_bytes), data_only=True)
     result_orders = []
@@ -143,7 +141,6 @@ def parse_coupang_order_excel(file_bytes):
         items = []
         seen_codes = set()
 
-        # 20행이 표 헤더이므로 21행부터 끝까지 스캔
         for r in range(21, ws.max_row + 1):
             col_a = cell_text(ws.cell(r, 1).value)
             if col_a == '합계':
@@ -153,7 +150,6 @@ def parse_coupang_order_excel(file_bytes):
             raw_name = cell_text(ws.cell(r, 3).value)  # C열: 상품명
             raw_qty = ws.cell(r, 8).value              # H열: 업체납품가능수량
 
-            # 바코드 행(B열이 비어 있고 C열에 R... 바코드만 있는 행) 건너뛰기
             if not sku_code or not re.fullmatch(r'\d{5,12}', sku_code):
                 continue
             if sku_code in seen_codes:
@@ -202,9 +198,10 @@ def get_gspread_client():
 
 def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_title_row, basket_start_row):
     """
-    12.16 예시 시트 규격에 맞춰 줄무늬 배경색(흰색 / 연한 회색 교차) 및 테두리 적용
-    - 좌측 표: A{product_start_row}:J{sum_row - 1}
-    - 우측 파렛트 표: L{product_start_row}:AH{sum_row - 1}
+    12.16 예시 시트 규격에 맞춰 서식 정리:
+    - 상품 데이터 행(4행~합계 전행)의 굵은 글씨(bold) 초기화 및 교차 줄무늬 배경색 적용
+    - I열(합계)은 숫자 강조를 위해 굵게 유지
+    - 하단 바구니 표는 24번 행(대표 서식)을 기준으로 22~25번 행 모두 동일 서식 및 행 높이 적용
     """
     sheet_id = ws.id
     requests = []
@@ -218,7 +215,7 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
         'color': {'red': 0.75, 'green': 0.75, 'blue': 0.75}
     }
 
-    # 1) 상품 행 교차 색상(줄무늬) 및 테두리 적용 (좌측 A~J, 우측 L~AH)
+    # 1) 상품 데이터 행 교차 줄무늬 + bold 초기화 (L16:AH16 등이 굵게 남지 않도록 처리)
     for idx in range(num_products):
         r_zero = (product_start_row - 1) + idx
         bg = white_bg if idx % 2 == 0 else zebra_bg
@@ -235,6 +232,7 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
                     'cell': {
                         'userEnteredFormat': {
                             'backgroundColor': bg,
+                            'textFormat': {'bold': False},
                             'borders': {
                                 'top': thin_border,
                                 'bottom': thin_border,
@@ -243,9 +241,28 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
                             }
                         }
                     },
-                    'fields': 'userEnteredFormat(backgroundColor,borders)'
+                    'fields': 'userEnteredFormat(backgroundColor,textFormat.bold,borders)'
                 }
             })
+
+        # 좌측 표 I열(합계 수량)만 굵게 표시
+        requests.append({
+            'repeatCell': {
+                'range': {
+                    'sheetId': sheet_id,
+                    'startRowIndex': r_zero,
+                    'endRowIndex': r_zero + 1,
+                    'startColumnIndex': 8,
+                    'endColumnIndex': 9,
+                },
+                'cell': {
+                    'userEnteredFormat': {
+                        'textFormat': {'bold': True},
+                    }
+                },
+                'fields': 'userEnteredFormat.textFormat.bold'
+            }
+        })
 
     # 2) 합계 행 스타일 (A:J, L:AH)
     sum_r_zero = sum_row - 1
@@ -275,8 +292,13 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
             }
         })
 
-    # 3) 하단 과일팩 바구니 표 스타일 (B~E열)
+    # 3) 하단 바구니 표 서식 통일: 24번 행(대표 서식, index 23)의 서식을 데이터 행 전체에 복사
     b_head_zero = basket_title_row - 1
+    b_first_zero = basket_start_row - 1
+    b_last_zero = b_first_zero + len(BASKET_PRODUCTS)
+    ref_row_zero = 23  # 24번 행 (0-based index 23)
+
+    # 헤더 행(21번 행) 스타일
     requests.append({
         'repeatCell': {
             'range': {
@@ -301,32 +323,44 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
             'fields': 'userEnteredFormat(backgroundColor,textFormat.bold,borders)'
         }
     })
-    for idx in range(len(BASKET_PRODUCTS)):
-        r_zero = (basket_start_row - 1) + idx
-        bg = white_bg if idx % 2 == 0 else zebra_bg
-        requests.append({
-            'repeatCell': {
-                'range': {
-                    'sheetId': sheet_id,
-                    'startRowIndex': r_zero,
-                    'endRowIndex': r_zero + 1,
-                    'startColumnIndex': 1,
-                    'endColumnIndex': 5,
-                },
-                'cell': {
-                    'userEnteredFormat': {
-                        'backgroundColor': bg,
-                        'borders': {
-                            'top': thin_border,
-                            'bottom': thin_border,
-                            'left': thin_border,
-                            'right': thin_border,
-                        }
-                    }
-                },
-                'fields': 'userEnteredFormat(backgroundColor,borders)'
-            }
-        })
+
+    # 24번 행 서식을 22~25번 행 전체에 붙여넣기 (23번 행 포함 모든 행 서식 동일화)
+    requests.append({
+        'copyPaste': {
+            'source': {
+                'sheetId': sheet_id,
+                'startRowIndex': ref_row_zero,
+                'endRowIndex': ref_row_zero + 1,
+                'startColumnIndex': 1,
+                'endColumnIndex': 5,
+            },
+            'destination': {
+                'sheetId': sheet_id,
+                'startRowIndex': b_first_zero,
+                'endRowIndex': b_last_zero,
+                'startColumnIndex': 1,
+                'endColumnIndex': 5,
+            },
+            'pasteType': 'PASTE_FORMAT',
+            'pasteOrientation': 'NORMAL'
+        }
+    })
+
+    # 22~25번 행 높이도 동일하게 맞춤 (24px)
+    requests.append({
+        'updateDimensionProperties': {
+            'range': {
+                'sheetId': sheet_id,
+                'dimension': 'ROWS',
+                'startIndex': b_first_zero,
+                'endIndex': b_last_zero,
+            },
+            'properties': {
+                'pixelSize': 24
+            },
+            'fields': 'pixelSize'
+        }
+    })
 
     if requests:
         ws.spreadsheet.batch_update({'requests': requests})
@@ -338,6 +372,7 @@ def sync_orders_to_google_sheet(parsed_orders):
     - A: 상품코드(오름차순), B: 상품명, C: 개당무게, D~H: 발주1~발주5, I: 합계, J: 무게
     - L2: 입고예정일, M2: 요일
     - L4~: =B4~ (상품명), M4~: =I4~ (수량합계), AH4~: =M4-SUM(N4:AG4) (남은양)
+    - N4:AG (파렛트 1~20번 입력 칸)는 새 시트 생성 시 깨끗하게 비워둠
     - 하단 표: 태국 남독마이 망고 4종 바구니 필요 개수 자동 계산
     """
     gc = get_gspread_client()
@@ -372,12 +407,11 @@ def sync_orders_to_google_sheet(parsed_orders):
 
         all_values = ws.get_all_values()
 
-        # 기존 데이터 로드 (기존 탭에 이미 발주 데이터가 들어있는 경우)
         order_slots = []          # [{'label': '발주1(150271737)', 'order_no': '150271737', 'qtys': {sku_code: qty}}]
         product_catalog = {}      # sku_code -> {'sku_name': ..., 'weight_kg': ...}
 
         if not is_new_sheet and len(all_values) >= 4:
-            header_row = all_values[2]  # 3행: A=상품코드, B=상품명, C=개당무게, D~H=발주1~5
+            header_row = all_values[2]  # 3행
             slot_cols = []
             for c_idx in range(3, min(8, len(header_row))):  # D(3) ~ H(7)
                 h_val = str(header_row[c_idx]).strip()
@@ -466,8 +500,11 @@ def sync_orders_to_google_sheet(parsed_orders):
         basket_title_row = sum_row + 2
         basket_start_row = basket_title_row + 1
 
-        # 기존 예시 잔여 데이터 초기화
-        ws.batch_clear(["A3:J35", "L4:M35", "AH4:AH35"])
+        # 기존 예시 잔여 데이터 초기화 (새 시트일 때는 파렛트 입력 칸 N4:AG35도 함께 비움)
+        clear_ranges = ["A3:J35", "L4:M35", "AH4:AH35"]
+        if is_new_sheet:
+            clear_ranges.append("N4:AG35")
+        ws.batch_clear(clear_ranges)
 
         updates = []
 
@@ -567,7 +604,7 @@ def sync_orders_to_google_sheet(parsed_orders):
 
         ws.batch_update(updates, value_input_option='USER_ENTERED')
 
-        # 줄무늬 배경색 및 테두리 서식 적용
+        # 서식 정리 (줄무늬, L16:AH16 bold 해제, 24번 행 서식 복사)
         apply_sheet_formatting(ws, start_row, num_products, sum_row, basket_title_row, basket_start_row)
 
         results_summary.append({
