@@ -25,17 +25,13 @@ TEMPLATE_SHEET_NAME = '12.16 예시'
 MAX_ORDERS_PER_SHEET = 5
 WEEKDAYS_KR = ['월요일', '화요일', '수요일', '목요일', '금요일', '토요일', '일요일']
 
-# 하단 바구니 계산 표 고정 품목 (품목명, 바구니당 입수량)
+# 하단 바구니 계산 표 고정 품목 (상품코드, 바구니당 입수량)
 BASKET_PRODUCTS = [
-    ('태국 남독마이 망고 1.1kg(4입)(S)', 4),
-    ('태국 남독마이 망고 900g (3입/팩)', 6),
-    ('태국 남독마이 망고,1.3kg(4입)(L),1개', 4),
-    ('태국 남독마이 망고 1.1kg (3입)(XL)', 6),
+    ('27080242', 4),  # 태국 남독마이 망고 1.1kg(4입)(S)
+    ('34302994', 6),  # 태국 남독마이 망고 900g (3입/팩)
+    ('43530568', 4),  # 태국 남독마이 망고,1.3kg(4입)(L),1개
+    ('43530633', 6),  # 태국 남독마이 망고 1.1kg (3입)(XL)
 ]
-
-
-def norm(v):
-    return re.sub(r'\s+', '', str(v or '')).lower()
 
 
 def cell_text(v):
@@ -48,6 +44,14 @@ def cell_text(v):
     if isinstance(v, float) and v.is_integer():
         return str(int(v))
     return str(v).strip()
+
+
+def format_weight(value):
+    try:
+        num = float(str(value or 0).replace(',', '').strip() or 0)
+        return int(num) if num.is_integer() else round(num, 3)
+    except (TypeError, ValueError):
+        return 0
 
 
 def parse_date(value):
@@ -86,41 +90,19 @@ def col_idx_to_letter(idx):
     return result
 
 
-def clean_product_name(raw_name):
-    """[로켓프레시][과일] 이웃마을 등 불필요한 태그 제거 및 공백 정리"""
-    text = re.sub(r'\s+', ' ', str(raw_name or '')).strip()
-    text = re.sub(r'\[?\s*로켓프레시\s*\]?', '', text)
-    text = re.sub(r'\[?\s*(?:과일|광일|채소|신선)\s*\]?', '', text)
-    text = re.sub(r'\[[^\]]*\]', '', text)
-    text = text.replace('이웃마을', '')
-    text = re.sub(r'^[\]\)\s,]+', '', text)
-    text = re.sub(r'\s+', ' ', text).strip()
-    text = re.sub(r'\(\s+', '(', text)
-    text = re.sub(r'\s+\)', ')', text)
-    return text
+def build_product_map(products):
+    """상품코드(sku_no) 기준 조회용 딕셔너리 생성"""
+    return {str(p['sku_no']).strip(): p for p in products}
 
 
-def extract_weight_kg(product_name):
-    """상품명에서 kg 또는 g 단위 숫자를 추출해 kg 단위 실수로 반환"""
-    text = str(product_name or '').lower()
-    kg_match = re.search(r'(\d+(?:\.\d+)?)\s*kg', text)
-    if kg_match:
-        val = float(kg_match.group(1))
-        return int(val) if val.is_integer() else round(val, 3)
-    g_match = re.search(r'(\d+(?:\.\d+)?)\s*g(?![a-z])', text)
-    if g_match:
-        val = round(float(g_match.group(1)) / 1000.0, 3)
-        return int(val) if val.is_integer() else val
-    return 0
-
-
-def parse_coupang_order_excel(file_bytes):
+def parse_coupang_order_excel(file_bytes, product_map):
     """
     쿠팡 엑셀 발주서(PO_*.xlsx) 파싱:
     - C10: 발주번호
     - F13: 입고예정일시
     - C13: 물류센터명
-    - A20 표 아래(22행~): B열=상품코드, C열=상품명, H열=업체납품가능수량
+    - A20 표 아래(22행~): B열=상품코드, H열=업체납품가능수량
+    - 상품명(sheet_name) 및 중량(weight_kg)은 등록된 상품 목록(products.json)에서 매칭
     """
     wb = openpyxl.load_workbook(BytesIO(file_bytes), data_only=True)
     result_orders = []
@@ -147,7 +129,6 @@ def parse_coupang_order_excel(file_bytes):
                 break
 
             sku_code = cell_text(ws.cell(r, 2).value)  # B열: 상품코드
-            raw_name = cell_text(ws.cell(r, 3).value)  # C열: 상품명
             raw_qty = ws.cell(r, 8).value              # H열: 업체납품가능수량
 
             if not sku_code or not re.fullmatch(r'\d{5,12}', sku_code):
@@ -155,20 +136,30 @@ def parse_coupang_order_excel(file_bytes):
             if sku_code in seen_codes:
                 continue
 
-            cleaned_name = clean_product_name(raw_name)
-            weight_kg = extract_weight_kg(cleaned_name)
-
             try:
                 qty_val = int(float(str(raw_qty or 0).replace(',', '').strip() or 0))
             except ValueError:
                 qty_val = 0
 
+            matched = product_map.get(sku_code)
+            if matched:
+                display_name = matched.get('sheet_name') or matched.get('sku_name', '')
+                weight_kg = format_weight(matched.get('weight_kg', 0))
+                is_registered = True
+            else:
+                # 미등록 상품코드는 누락 방지용으로 임시 표시
+                excel_name = cell_text(ws.cell(r, 3).value)
+                display_name = f'[미등록] {excel_name}' if excel_name else f'[미등록] {sku_code}'
+                weight_kg = 0
+                is_registered = False
+
             seen_codes.add(sku_code)
             items.append({
                 'sku_code': sku_code,
-                'sku_name': cleaned_name,
+                'sku_name': display_name,
                 'weight_kg': weight_kg,
                 'qty': qty_val,
+                'registered': is_registered,
             })
 
         if items:
@@ -180,7 +171,7 @@ def parse_coupang_order_excel(file_bytes):
             })
 
     if not result_orders:
-        raise ValueError('엑셀 파일에서 발주번호(C10), 입고예정일(F13) 및 상품 목록(B/C/H열)을 찾지 못했습니다.')
+        raise ValueError('엑셀 파일에서 발주번호(C10), 입고예정일(F13) 및 상품 목록(B/H열)을 찾지 못했습니다.')
 
     return result_orders
 
@@ -201,7 +192,7 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
     12.16 예시 시트 규격에 맞춰 서식 정리:
     - 상품 데이터 행(4행~합계 전행)의 굵은 글씨(bold) 초기화 및 교차 줄무늬 배경색 적용
     - I열(합계)은 숫자 강조를 위해 굵게 유지
-    - 하단 바구니 표는 24번 행(대표 서식)을 기준으로 데이터 행 + 합계 행 모두 동일 서식 및 행 높이 적용
+    - 하단 바구니 표(A:E)는 24번 행(대표 서식)을 기준으로 데이터 행 + 합계 행 모두 동일 서식 및 행 높이 적용
     """
     sheet_id = ws.id
     requests = []
@@ -292,20 +283,20 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
             }
         })
 
-    # 3) 하단 바구니 표 서식 통일: 24번 행(대표 서식)의 서식을 데이터 행 + 합계 행 전체에 복사
+    # 3) 하단 바구니 표(A:E) 서식 통일: 24번 행(대표 서식)의 서식을 데이터 행 + 합계 행 전체에 복사
     b_head_zero = basket_title_row - 1
     b_first_zero = basket_start_row - 1
     b_total_end_zero = b_first_zero + len(BASKET_PRODUCTS) + 1  # 데이터 4행 + 합계 1행
     ref_row_zero = 23  # 24번 행 (0-based index 23)
 
-    # 헤더 행 스타일
+    # 헤더 행 스타일 (A:E)
     requests.append({
         'repeatCell': {
             'range': {
                 'sheetId': sheet_id,
                 'startRowIndex': b_head_zero,
                 'endRowIndex': b_head_zero + 1,
-                'startColumnIndex': 1,
+                'startColumnIndex': 0,
                 'endColumnIndex': 5,
             },
             'cell': {
@@ -324,21 +315,21 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
         }
     })
 
-    # 24번 행 서식을 바구니 데이터 행 + 합계 행 전체에 붙여넣기
+    # 24번 행 서식을 바구니 데이터 행 + 합계 행 전체에 붙여넣기 (A:E)
     requests.append({
         'copyPaste': {
             'source': {
                 'sheetId': sheet_id,
                 'startRowIndex': ref_row_zero,
                 'endRowIndex': ref_row_zero + 1,
-                'startColumnIndex': 1,
+                'startColumnIndex': 0,
                 'endColumnIndex': 5,
             },
             'destination': {
                 'sheetId': sheet_id,
                 'startRowIndex': b_first_zero,
                 'endRowIndex': b_total_end_zero,
-                'startColumnIndex': 1,
+                'startColumnIndex': 0,
                 'endColumnIndex': 5,
             },
             'pasteType': 'PASTE_FORMAT',
@@ -366,14 +357,14 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
         ws.spreadsheet.batch_update({'requests': requests})
 
 
-def sync_orders_to_google_sheet(parsed_orders):
+def sync_orders_to_google_sheet(parsed_orders, product_map):
     """
     12.16 예시 시트 구조를 그대로 복제·유지하면서 입고예정일 탭에 발주 데이터 반영:
     - A: 상품코드(오름차순), B: 상품명, C: 개당무게, D~H: 발주1~발주5, I: 합계, J: 무게
     - L2: 입고예정일, M2: 요일
     - L4~: =B4~ (상품명), M4~: =I4~ (수량합계), AH4~: =M4-SUM(N4:AG4) (남은양)
     - N4:AG (파렛트 1~20번 입력 칸)는 새 시트 생성 시 깨끗하게 비워둠
-    - 하단 표: 태국 남독마이 망고 4종 바구니 필요 개수 및 합계 자동 계산
+    - 하단 바구니 표(A:E): 상품코드 기준 매칭 및 합계 자동 계산
     """
     gc = get_gspread_client()
     sh = gc.open_by_key(SPREADSHEET_ID)
@@ -408,13 +399,13 @@ def sync_orders_to_google_sheet(parsed_orders):
 
         all_values = ws.get_all_values()
 
-        order_slots = []          # [{'label': '발주1(150271737)', 'order_no': '150271737', 'qtys': {sku_code: qty}}]
-        product_catalog = {}      # sku_code -> {'sku_name': ..., 'weight_kg': ...}
+        order_slots = []
+        product_catalog = {}
 
         if not is_new_sheet and len(all_values) >= 4:
-            header_row = all_values[2]  # 3행
+            header_row = all_values[2]
             slot_cols = []
-            for c_idx in range(3, min(8, len(header_row))):  # D(3) ~ H(7)
+            for c_idx in range(3, min(8, len(header_row))):
                 h_val = str(header_row[c_idx]).strip()
                 m_no = re.search(r'\((\d+)\)', h_val)
                 if m_no:
@@ -430,14 +421,13 @@ def sync_orders_to_google_sheet(parsed_orders):
                     break
                 sku_c = col_a if col_a else f"EXIST_{r_idx:04d}_{col_b}"
                 w_val = str(row[2]).strip() if len(row) > 2 else '0'
-                try:
-                    w_num = float(w_val) if w_val else extract_weight_kg(col_b)
-                except ValueError:
-                    w_num = extract_weight_kg(col_b)
+                w_num = format_weight(w_val)
 
+                # 기존 행도 최신 상품 관리 정보가 있으면 반영
+                matched = product_map.get(sku_c)
                 product_catalog[sku_c] = {
-                    'sku_name': col_b,
-                    'weight_kg': int(w_num) if float(w_num).is_integer() else w_num,
+                    'sku_name': (matched.get('sheet_name') or matched.get('sku_name', col_b)) if matched else col_b,
+                    'weight_kg': format_weight(matched.get('weight_kg', w_num)) if matched else w_num,
                 }
                 for c_idx, slot_idx in slot_cols:
                     raw_q = str(row[c_idx]).strip() if len(row) > c_idx else ''
@@ -590,21 +580,23 @@ def sync_orders_to_google_sheet(parsed_orders):
             'values': [['합계'] + pallet_col_sums]
         })
 
-        # 4) 하단 과일팩 바구니 계산 표 (태국 남독마이 망고 4종 + 합계 행)
+        # 4) 하단 과일팩 바구니 계산 표 (A:E) — 상품코드 기준 매칭 및 합계
         basket_rows = [
-            ['상품명', '발주수량', '바구니에 들어가는 갯수', '필요 바구니 갯수']
+            ['상품코드', '상품명', '발주수량', '바구니에 들어가는 갯수', '필요 바구니 갯수']
         ]
-        for b_idx, (b_name, cap_per_basket) in enumerate(BASKET_PRODUCTS):
+        for b_idx, (b_code, cap_per_basket) in enumerate(BASKET_PRODUCTS):
             br = basket_start_row + b_idx
-            qty_lookup_formula = f'=SUMIF($B${start_row}:$B${end_product_row}, B{br}, $I${start_row}:$I${end_product_row})'
+            matched = product_map.get(b_code)
+            b_name = (matched.get('sheet_name') or matched.get('sku_name', '')) if matched else f'[미등록] {b_code}'
+            qty_lookup_formula = f'=SUMIF($A${start_row}:$A${end_product_row}, A{br}, $I${start_row}:$I${end_product_row})'
             need_basket_formula = f'=ROUNDUP(C{br}/D{br}, 0)'
-            basket_rows.append([b_name, qty_lookup_formula, cap_per_basket, need_basket_formula])
+            basket_rows.append([b_code, b_name, qty_lookup_formula, cap_per_basket, need_basket_formula])
 
         # 바구니 표 마지막 줄: D열 '합계', E열 '=SUM(E시작행:E끝행)'
-        basket_rows.append(['', '', '합계', f'=SUM(E{basket_start_row}:E{basket_end_row})'])
+        basket_rows.append(['', '', '', '합계', f'=SUM(E{basket_start_row}:E{basket_end_row})'])
 
         updates.append({
-            'range': f"B{basket_title_row}:E{basket_sum_row}",
+            'range': f"A{basket_title_row}:E{basket_sum_row}",
             'values': basket_rows
         })
 
@@ -662,6 +654,10 @@ def initialize_products():
 
 
 def validate_products(raw):
+    """
+    기존 products.json({sku_no, sku_name, active})과
+    신규 products.json({sku_no, sheet_name, sku_name, weight_kg, active}) 모두 호환
+    """
     if isinstance(raw, dict):
         raw = raw.get('products', [])
     if not isinstance(raw, list):
@@ -672,6 +668,8 @@ def validate_products(raw):
             raise ValueError(f'{i}번째 상품 형식이 올바르지 않습니다.')
         sku = str(item.get('sku_no', '')).strip()
         name = str(item.get('sku_name', '')).strip()
+        sheet_name = str(item.get('sheet_name', '')).strip() or name
+        weight_kg = format_weight(item.get('weight_kg', 0))
         active = item.get('active', True)
         if not sku or not name:
             raise ValueError(f'{i}번째 상품의 SKU No 또는 SKU Name이 비어 있습니다.')
@@ -680,7 +678,13 @@ def validate_products(raw):
         if not isinstance(active, bool):
             raise ValueError(f'{sku}의 active 값은 true 또는 false여야 합니다.')
         seen.add(sku)
-        result.append({'sku_no': sku, 'sku_name': name, 'active': active})
+        result.append({
+            'sku_no': sku,
+            'sheet_name': sheet_name,
+            'sku_name': name,
+            'weight_kg': weight_kg,
+            'active': active,
+        })
     return result
 
 
@@ -848,12 +852,14 @@ else:
         '🗂️ 3. 상품 관리'
     ])
 
+    product_map = build_product_map(st.session_state.products)
+
     # ==========================================
     # 탭 1: 쿠팡 발주서 엑셀(PO_*.xlsx) -> 구글 시트 자동 입력
     # ==========================================
     with tab_excel_sheet:
         st.subheader('쿠팡 발주서 엑셀(PO_*.xlsx) → 구글 시트 자동 등록')
-        st.write('쿠팡에서 다운로드한 발주서 엑셀 파일(.xlsx)을 1개 이상 업로드하면 입고예정일 탭(최대 발주1~5)을 자동 생성하고 상품코드 오름차순으로 정리합니다.')
+        st.write('엑셀 발주서에서 상품코드와 수량만 읽고, 상품명과 중량(kg)은 3번 탭에 등록한 상품 정보와 매칭해 구글 시트를 완성합니다.')
 
         uploaded_excels = st.file_uploader(
             '쿠팡 발주서 엑셀 파일 선택 (여러 개 동시 선택 가능)',
@@ -868,7 +874,7 @@ else:
             parse_errors = []
             for excel_file in uploaded_excels:
                 try:
-                    extracted_orders = parse_coupang_order_excel(excel_file.getvalue())
+                    extracted_orders = parse_coupang_order_excel(excel_file.getvalue(), product_map)
                     for parsed in extracted_orders:
                         if parsed['order_no'] in seen_upload_nos:
                             st.warning(f"{excel_file.name}: 발주번호 {parsed['order_no']}가 중복 포함되어 1건만 반영합니다.")
@@ -882,25 +888,37 @@ else:
                 st.error(err)
 
             if parsed_list:
+                unregistered_codes = []
                 for p_order in parsed_list:
                     d_str = p_order['delivery_date'].strftime('%Y-%m-%d')
                     tab_name = f"{p_order['delivery_date'].month}.{p_order['delivery_date'].day}"
+                    for it in p_order['items']:
+                        if not it['registered'] and it['sku_code'] not in unregistered_codes:
+                            unregistered_codes.append(it['sku_code'])
+
                     with st.expander(f"발주번호 {p_order['order_no']} | 입고예정일: {d_str} (시트탭: {tab_name}) | 총 {len(p_order['items'])}개 품목", expanded=True):
                         preview_rows = [
                             {
                                 '상품코드': it['sku_code'],
-                                '정제된 상품명': it['sku_name'],
+                                '매칭된 시트 상품명': it['sku_name'],
                                 '개당무게(kg)': it['weight_kg'],
-                                '업체납품가능수량': it['qty']
+                                '업체납품가능수량': it['qty'],
+                                '등록 상태': '등록됨' if it['registered'] else '미등록'
                             }
                             for it in p_order['items']
                         ]
                         st.dataframe(preview_rows, use_container_width=True, hide_index=True)
 
+                if unregistered_codes:
+                    st.warning(
+                        f"3번 탭에 등록되지 않은 상품코드가 있습니다 ({', '.join(unregistered_codes)}). "
+                        "그대로 반영하면 '[미등록]' 표시와 중량 0으로 들어갑니다. 먼저 3번 탭에서 등록하는 걸 권장해요."
+                    )
+
                 if st.button('🚀 구글 시트에 자동 반영하기', type='primary', use_container_width=True):
                     try:
                         with st.spinner('구글 시트에 시트 생성 및 데이터를 입력하고 있습니다...'):
-                            summaries = sync_orders_to_google_sheet(parsed_list)
+                            summaries = sync_orders_to_google_sheet(parsed_list, product_map)
                         for s in summaries:
                             if s['added_orders']:
                                 action_txt = '새 시트 생성 완료' if s['is_new'] else '신규 발주 추가 완료'
@@ -917,7 +935,7 @@ else:
                         st.error(f'구글 시트 반영 중 오류가 발생했습니다: {exc}')
 
     # ==========================================
-    # 탭 2: 직접 입력
+    # 탭 2: 직접 입력 (PPT 생성 시 기존과 동일하게 sku_name 사용)
     # ==========================================
     with tab_manual:
         st.subheader('납품 기본정보')
@@ -988,7 +1006,14 @@ else:
                             st.rerun()
 
                         chosen = product_labels[selected_label]
-                        manual_records.append({'파렛트': str(pallet_no), 'SKU No': chosen['sku_no'], 'SKU NAME': chosen['sku_name'], 'box수량': box_qty, '수량': qty, '제조일자': dotted_date(delivery_date)})
+                        manual_records.append({
+                            '파렛트': str(pallet_no),
+                            'SKU No': chosen['sku_no'],
+                            'SKU NAME': chosen['sku_name'],
+                            'box수량': box_qty,
+                            '수량': qty,
+                            '제조일자': dotted_date(delivery_date),
+                        })
 
                     if st.button('＋ 상품 추가', key=f'add_row_{pallet_no}', use_container_width=True):
                         st.session_state.pallet_items[pallet_no].append(st.session_state.next_item_id)
@@ -1010,11 +1035,11 @@ else:
                     st.error(f'PPT를 생성하지 못했습니다: {exc}')
 
     # ==========================================
-    # 탭 3: 상품 관리
+    # 탭 3: 상품 관리 (SKU No, 구글시트 상품명, SKU Name, 중량(kg))
     # ==========================================
     with tab_products:
         st.subheader('상품 목록 관리')
-        st.caption('상품 목록 원본은 GitHub 저장소의 products.json입니다. 사이트 접속 시 자동으로 불러오며, 중지 상품은 파렛트 입력 드롭다운에 표시되지 않습니다.')
+        st.caption('상품코드(SKU No)를 기준으로 구글시트 상품명·중량(kg)은 1번 탭에, SKU Name은 2번 탭 PPT에 사용됩니다.')
         st.caption('GitHub 원본: ccfeel2-beep/coupangpallet · main / products.json')
 
         if st.session_state.get('products_load_error'):
@@ -1034,32 +1059,79 @@ else:
                 st.error(f'GitHub 상품 목록을 새로고침하지 못했습니다. 현재 화면의 상품 목록은 유지됩니다. 오류: {exc}')
 
         with st.form('add_product_form', clear_on_submit=True):
-            c1, c2 = st.columns(2)
-            new_sku = c1.text_input('SKU No', placeholder='예: 10001')
-            new_name = c2.text_input('SKU Name', placeholder='예: 태국 망고 5kg')
+            c1, c2 = st.columns([1.2, 2.0])
+            new_sku = c1.text_input('SKU No (상품코드)', placeholder='예: 27080242')
+            new_sheet_name = c2.text_input('구글시트 상품명', placeholder='예: 태국 남독마이 망고 1.1kg(4입)(S)')
+            c3, c4 = st.columns([2.0, 1.2])
+            new_name = c3.text_input('SKU Name (PPT용 상품명)', placeholder='예: 태국 남독마이 망고 1.1kg(4입)(S)')
+            new_weight = c4.number_input('중량(kg)', min_value=0.0, step=0.1, value=0.0, format='%.3f')
             add_clicked = st.form_submit_button('상품 등록', type='primary', use_container_width=True)
         if add_clicked:
-            sku, name = new_sku.strip(), new_name.strip()
-            if not sku or not name:
-                st.error('SKU No와 SKU Name을 모두 입력해 주세요.')
+            sku = new_sku.strip()
+            sheet_n = new_sheet_name.strip()
+            sku_n = new_name.strip()
+            w_val = format_weight(new_weight)
+            if not sku or not sheet_n or not sku_n:
+                st.error('SKU No, 구글시트 상품명, SKU Name을 모두 입력해 주세요.')
             elif any(p['sku_no'] == sku for p in st.session_state.products):
                 st.error('이미 등록된 SKU No입니다.')
             else:
-                st.session_state.products.append({'sku_no': sku, 'sku_name': name, 'active': True})
+                st.session_state.products.append({
+                    'sku_no': sku,
+                    'sheet_name': sheet_n,
+                    'sku_name': sku_n,
+                    'weight_kg': w_val,
+                    'active': True,
+                })
                 st.success(f'{sku} 상품을 등록했습니다. GitHub에 반영하려면 아래 JSON을 다운로드해 저장소의 products.json을 교체해 주세요.')
                 st.rerun()
 
         if st.session_state.products:
-            st.markdown('**등록된 상품**')
+            st.markdown('**등록된 상품 (바로 수정 가능)**')
             for idx, product in enumerate(st.session_state.products):
                 with st.container(border=True):
-                    c1, c2, c3 = st.columns([1.1, 2.2, 1.2])
-                    c1.write(product['sku_no'])
-                    c2.write(product['sku_name'])
+                    c1, c2, c3, c4, c5 = st.columns([1.0, 2.2, 2.2, 0.9, 1.0])
+                    c1.write(f"**{product['sku_no']}**")
+                    new_sn = c2.text_input(
+                        '구글시트 상품명',
+                        value=product.get('sheet_name', product['sku_name']),
+                        key=f"product_sheet_name_{product['sku_no']}",
+                        label_visibility='collapsed'
+                    )
+                    new_nm = c3.text_input(
+                        'SKU Name',
+                        value=product['sku_name'],
+                        key=f"product_sku_name_{product['sku_no']}",
+                        label_visibility='collapsed'
+                    )
+                    new_wt = c4.number_input(
+                        '중량(kg)',
+                        min_value=0.0,
+                        step=0.1,
+                        value=float(product.get('weight_kg', 0)),
+                        format='%.3f',
+                        key=f"product_weight_{product['sku_no']}",
+                        label_visibility='collapsed'
+                    )
                     status_options = ['사용 중', '중지']
-                    selected = c3.selectbox('상태', status_options, index=0 if product['active'] else 1, key=f"product_status_{product['sku_no']}", label_visibility='collapsed')
+                    selected = c5.selectbox(
+                        '상태',
+                        status_options,
+                        index=0 if product['active'] else 1,
+                        key=f"product_status_{product['sku_no']}",
+                        label_visibility='collapsed'
+                    )
                     new_active = selected == '사용 중'
-                    if new_active != product['active']:
+                    new_wt_fmt = format_weight(new_wt)
+                    if (
+                        new_sn.strip() != product.get('sheet_name', product['sku_name'])
+                        or new_nm.strip() != product['sku_name']
+                        or new_wt_fmt != format_weight(product.get('weight_kg', 0))
+                        or new_active != product['active']
+                    ):
+                        st.session_state.products[idx]['sheet_name'] = new_sn.strip()
+                        st.session_state.products[idx]['sku_name'] = new_nm.strip()
+                        st.session_state.products[idx]['weight_kg'] = new_wt_fmt
                         st.session_state.products[idx]['active'] = new_active
                         st.rerun()
         else:
@@ -1069,7 +1141,7 @@ else:
         st.markdown('**GitHub에 저장할 상품 목록 다운로드**')
         json_data = json.dumps({'products': st.session_state.products}, ensure_ascii=False, indent=2).encode('utf-8')
         st.download_button('⬇️ 현재 상품 목록 JSON 다운로드', data=json_data, file_name='products.json', mime='application/json', use_container_width=True)
-        st.warning('상품을 추가하거나 사용/중지 상태를 변경한 뒤 JSON을 다운로드하고, GitHub 저장소의 최상위 products.json 파일을 교체해 Commit changes를 눌러 주세요.')
+        st.warning('상품을 추가·수정하거나 사용/중지 상태를 변경한 뒤 JSON을 다운로드하고, GitHub 저장소의 최상위 products.json 파일을 교체해 Commit changes를 눌러 주세요.')
 
 st.divider()
 st.caption('주의: 실제 납품 전에 생성된 PPT의 품목, 수량, 박스 합계와 표 넘침 여부를 확인해 주세요.')
