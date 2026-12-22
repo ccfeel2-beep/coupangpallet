@@ -363,7 +363,8 @@ def sync_orders_to_google_sheet(parsed_orders, product_map):
     - A: 상품코드(오름차순), B: 상품명, C: 개당무게, D~H: 발주1~발주5, I: 합계, J: 무게
     - L2: 입고예정일, M2: 요일
     - L4~: =B4~ (상품명), M4~: =I4~ (수량합계), AH4~: =M4-SUM(N4:AG4) (남은양)
-    - N4:AG (파렛트 1~20번 입력 칸)는 새 시트 생성 시 깨끗하게 비워둠
+    - 기존 시트에 발주 추가 시, 이전에 입력한 N4:AG 파렛트 수량이 상품코드를 따라 이동하며
+      옛날 합계 행의 SUM 수식은 깨끗하게 지워짐
     - 하단 바구니 표(A:E): 상품코드 기준 매칭 및 합계 자동 계산
     """
     gc = get_gspread_client()
@@ -401,6 +402,8 @@ def sync_orders_to_google_sheet(parsed_orders, product_map):
 
         order_slots = []
         product_catalog = {}
+        # 기존 시트에 입력된 파렛트 수량 백업: {sku_code: [p1, ..., p20]}
+        pallet_backup = {}
 
         if not is_new_sheet and len(all_values) >= 4:
             header_row = all_values[2]
@@ -417,6 +420,7 @@ def sync_orders_to_google_sheet(parsed_orders, product_map):
                 row = all_values[r_idx]
                 col_a = str(row[0]).strip() if len(row) > 0 else ''
                 col_b = str(row[1]).strip() if len(row) > 1 else ''
+                # '합계' 행을 만나면 즉시 종료 (옛날 합계 행의 =SUM 수식 백업 방지)
                 if col_a == '합계' or col_b == '합계' or (not col_a and not col_b):
                     break
                 sku_c = col_a if col_a else f"EXIST_{r_idx:04d}_{col_b}"
@@ -433,6 +437,13 @@ def sync_orders_to_google_sheet(parsed_orders, product_map):
                     raw_q = str(row[c_idx]).strip() if len(row) > c_idx else ''
                     q_num = int(float(raw_q)) if raw_q.replace('.', '', 1).isdigit() else 0
                     order_slots[slot_idx]['qtys'][sku_c] = q_num
+
+                # N열(index 13) ~ AG열(index 32) 파렛트 1~20번 입력값 백업
+                p_vals = []
+                for p_col in range(13, 33):
+                    val = str(row[p_col]).strip() if len(row) > p_col else ''
+                    p_vals.append(val)
+                pallet_backup[sku_c] = p_vals
 
         existing_order_nos = {s['order_no'] for s in order_slots}
         added_orders = []
@@ -493,10 +504,8 @@ def sync_orders_to_google_sheet(parsed_orders, product_map):
         basket_end_row = basket_start_row + len(BASKET_PRODUCTS) - 1
         basket_sum_row = basket_end_row + 1
 
-        # 기존 예시 잔여 데이터 초기화 (새 시트일 때는 파렛트 입력 칸 N4:AG35도 함께 비움)
-        clear_ranges = ["A3:J35", "L4:M35", "AH4:AH35"]
-        if is_new_sheet:
-            clear_ranges.append("N4:AG35")
+        # 기존 잔여 데이터 및 옛날 합계 행의 SUM 수식까지 모두 깨끗하게 초기화
+        clear_ranges = ["A3:J35", "L4:AG35", "AH4:AH35"]
         ws.batch_clear(clear_ranges)
 
         updates = []
@@ -524,9 +533,10 @@ def sync_orders_to_google_sheet(parsed_orders, product_map):
             'values': [['상품코드', '상품명', '개당무게'] + order_headers + ['합계', '무게']]
         })
 
-        # 3) 상품별 행 (4행~) 및 우측 L/M/AH 수식
+        # 3) 상품별 행 (4행~) 및 우측 L/M/N~AG/AH
         left_rows = []
         right_lm_rows = []
+        right_pallet_rows = []
         right_ah_rows = []
 
         for idx, code in enumerate(sorted_codes):
@@ -544,8 +554,9 @@ def sync_orders_to_google_sheet(parsed_orders, product_map):
             weight_formula = f"=C{r}*I{r}"
             left_rows.append([code, info['sku_name'], info['weight_kg']] + qty_cells + [sum_formula, weight_formula])
 
-            # 우측 파렛트 표: L열=상품명(=B4), M열=수량(=I4), AH열=남은양(=M4-SUM(N4:AG4))
+            # 우측 파렛트 표: L열=상품명(=B4), M열=수량(=I4), N~AG열=백업한 파렛트 수량, AH열=남은양
             right_lm_rows.append([f"=B{r}", f"=I{r}"])
+            right_pallet_rows.append(pallet_backup.get(code, [''] * 20))
             right_ah_rows.append([f"=M{r}-SUM(N{r}:AG{r})"])
 
         # 합계 행 (sum_row)
@@ -570,6 +581,10 @@ def sync_orders_to_google_sheet(parsed_orders, product_map):
         updates.append({
             'range': f"L{start_row}:M{end_product_row}",
             'values': right_lm_rows
+        })
+        updates.append({
+            'range': f"N{start_row}:AG{end_product_row}",
+            'values': right_pallet_rows
         })
         updates.append({
             'range': f"AH{start_row}:AH{end_product_row}",
