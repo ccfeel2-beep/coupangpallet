@@ -89,21 +89,21 @@
       "sheet_name": "브라질 애플 3.8kg 8-10과",
       "sku_name": "[로켓프레시] 이웃마을 브라질산 애플망고 3.8kg 8-10입",
       "weight_kg": 3.8,
-      "active": true
+      "active": false
     },
     {
       "sku_no": "72490565",
       "sheet_name": "브라질 애플 1.9kg 4-5과",
       "sku_name": "[로켓프레시] 이웃마을 브라질산 애플망고 1.9kg 4-5입",
       "weight_kg": 1.9,
-      "active": true
+      "active": false
     },
     {
       "sku_no": "72490567",
       "sheet_name": "브라질 애플 2.4kg 5-6과",
       "sku_name": "[로켓프레시] 이웃마을 브라질산 애플망고 2.4kg 5-6입",
       "weight_kg": 2.4,
-      "active": true
+      "active": false
     },
     {
       "sku_no": "87017170",
