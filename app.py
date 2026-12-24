@@ -190,9 +190,10 @@ def get_gspread_client():
 def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_title_row, basket_start_row):
     """
     12.16 예시 시트 규격에 맞춰 서식 정리:
-    - 상품 데이터 행(4행~합계 전행)의 굵은 글씨(bold) 초기화 및 교차 줄무늬 배경색 적용
-    - I열(합계)은 숫자 강조를 위해 굵게 유지
-    - 하단 바구니 표(A:E)는 24번 행(대표 서식)을 기준으로 데이터 행 + 합계 행 모두 동일 서식 및 행 높이 적용
+    - 4행(대표 데이터 행)의 전체 서식(정렬, 글자색, 폰트, 소수점 형식 등)을 모든 상품 행에 복사
+    - 상품 데이터 행(4행~합계 전행) 교차 줄무늬 배경색 및 행 높이 통일
+    - I열(합계)만 굵게 유지
+    - 하단 바구니 표(A:E) 서식 통일 및 헤더 줄바꿈(WRAP) 적용
     """
     sheet_id = ws.id
     requests = []
@@ -200,15 +201,43 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
     white_bg = {'red': 1.0, 'green': 1.0, 'blue': 1.0}
     zebra_bg = {'red': 0.949, 'green': 0.957, 'blue': 0.969}  # #F2F4F7 연한 회색
     total_bg = {'red': 0.851, 'green': 0.882, 'blue': 0.949}  # #D9E1F2 합계 행 배경
+    black_color = {'red': 0.0, 'green': 0.0, 'blue': 0.0}
     thin_border = {
         'style': 'SOLID',
         'width': 1,
         'color': {'red': 0.75, 'green': 0.75, 'blue': 0.75}
     }
 
-    # 1) 상품 데이터 행 교차 줄무늬 + bold 초기화
+    p_first_zero = product_start_row - 1
+    p_end_zero = p_first_zero + num_products
+
+    # 0) 4행(대표 서식 행)의 정렬·글자색·숫자형식·폰트 등을 상품 데이터 행 전체에 복사
+    if num_products > 1:
+        for start_c, end_c in [(0, 10), (11, 34)]:  # A:J, L:AH
+            requests.append({
+                'copyPaste': {
+                    'source': {
+                        'sheetId': sheet_id,
+                        'startRowIndex': p_first_zero,
+                        'endRowIndex': p_first_zero + 1,
+                        'startColumnIndex': start_c,
+                        'endColumnIndex': end_c,
+                    },
+                    'destination': {
+                        'sheetId': sheet_id,
+                        'startRowIndex': p_first_zero + 1,
+                        'endRowIndex': p_end_zero,
+                        'startColumnIndex': start_c,
+                        'endColumnIndex': end_c,
+                    },
+                    'pasteType': 'PASTE_FORMAT',
+                    'pasteOrientation': 'NORMAL'
+                }
+            })
+
+    # 1) 상품 데이터 행 교차 줄무늬 + bold 초기화 + 검은 글자색 고정
     for idx in range(num_products):
-        r_zero = (product_start_row - 1) + idx
+        r_zero = p_first_zero + idx
         bg = white_bg if idx % 2 == 0 else zebra_bg
         for start_c, end_c in [(0, 10), (11, 34)]:  # A:J (0~10), L:AH (11~34)
             requests.append({
@@ -223,7 +252,7 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
                     'cell': {
                         'userEnteredFormat': {
                             'backgroundColor': bg,
-                            'textFormat': {'bold': False},
+                            'textFormat': {'bold': False, 'foregroundColor': black_color},
                             'borders': {
                                 'top': thin_border,
                                 'bottom': thin_border,
@@ -232,7 +261,7 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
                             }
                         }
                     },
-                    'fields': 'userEnteredFormat(backgroundColor,textFormat.bold,borders)'
+                    'fields': 'userEnteredFormat(backgroundColor,textFormat.bold,textFormat.foregroundColor,borders)'
                 }
             })
 
@@ -255,6 +284,22 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
             }
         })
 
+    # 상품 데이터 행 높이 통일 (24px)
+    requests.append({
+        'updateDimensionProperties': {
+            'range': {
+                'sheetId': sheet_id,
+                'dimension': 'ROWS',
+                'startIndex': p_first_zero,
+                'endIndex': p_end_zero,
+            },
+            'properties': {
+                'pixelSize': 24
+            },
+            'fields': 'pixelSize'
+        }
+    })
+
     # 2) 합계 행 스타일 (A:J, L:AH)
     sum_r_zero = sum_row - 1
     for start_c, end_c in [(0, 10), (11, 34)]:
@@ -270,7 +315,7 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
                 'cell': {
                     'userEnteredFormat': {
                         'backgroundColor': total_bg,
-                        'textFormat': {'bold': True},
+                        'textFormat': {'bold': True, 'foregroundColor': black_color},
                         'borders': {
                             'top': thin_border,
                             'bottom': thin_border,
@@ -279,7 +324,7 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
                         }
                     }
                 },
-                'fields': 'userEnteredFormat(backgroundColor,textFormat.bold,borders)'
+                'fields': 'userEnteredFormat(backgroundColor,textFormat.bold,textFormat.foregroundColor,borders)'
             }
         })
 
@@ -289,7 +334,7 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
     b_total_end_zero = b_first_zero + len(BASKET_PRODUCTS) + 1  # 데이터 4행 + 합계 1행
     ref_row_zero = 23  # 24번 행 (0-based index 23)
 
-    # 헤더 행 스타일 (A:E)
+    # 헤더 행 스타일 (A:E) + 텍스트 줄바꿈(WRAP)으로 글자 잘림 방지
     requests.append({
         'repeatCell': {
             'range': {
@@ -302,7 +347,8 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
             'cell': {
                 'userEnteredFormat': {
                     'backgroundColor': total_bg,
-                    'textFormat': {'bold': True},
+                    'textFormat': {'bold': True, 'foregroundColor': black_color},
+                    'wrapStrategy': 'WRAP',
                     'borders': {
                         'top': thin_border,
                         'bottom': thin_border,
@@ -311,7 +357,7 @@ def apply_sheet_formatting(ws, product_start_row, num_products, sum_row, basket_
                     }
                 }
             },
-            'fields': 'userEnteredFormat(backgroundColor,textFormat.bold,borders)'
+            'fields': 'userEnteredFormat(backgroundColor,textFormat.bold,textFormat.foregroundColor,wrapStrategy,borders)'
         }
     })
 
